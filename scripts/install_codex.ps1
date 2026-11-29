@@ -1,6 +1,8 @@
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 $marketplace = Join-Path $repo 'codex-handoff'
+$manifest = Get-Content -LiteralPath (Join-Path $marketplace '.agents\plugins\marketplace.json') -Raw | ConvertFrom-Json
+$marketName = $manifest.name
 $plugin = Join-Path $marketplace 'plugins\codex-handoff'
 $shared = Join-Path $plugin 'bin\shared'
 New-Item -ItemType Directory -Force -Path $shared | Out-Null
@@ -20,10 +22,11 @@ if (-not $codexExecutable) { throw 'Could not locate codex CLI. Set CODEX_CLI_PA
 
 $markets = & $codexExecutable plugin marketplace list
 if ($LASTEXITCODE -ne 0) { throw 'Failed to list Codex plugin marketplaces.' }
-if (($markets -join "`n") -notmatch '(?<![\w-])codex-handoff-local(?![\w-])') {
+if (($markets -join "`n") -notmatch ('(?<![\w-])' + [regex]::Escape($marketName) + '(?![\w-])')) {
     & $codexExecutable plugin marketplace add $marketplace
     if ($LASTEXITCODE -ne 0) { throw 'Failed to register local marketplace codex-handoff-local.' }
 }
-& $codexExecutable plugin add 'codex-handoff@codex-handoff-local'
-if ($LASTEXITCODE -ne 0) { throw 'Failed to install plugin codex-handoff@codex-handoff-local.' }
-Write-Host 'Installed codex-handoff@codex-handoff-local successfully. Reload Codex Desktop to open the handoff panel.'
+$pluginName = 'codex-handoff@' + $marketName
+& $codexExecutable plugin add $pluginName
+if ($LASTEXITCODE -ne 0) { throw "Failed to install $pluginName." }
+Write-Host "Installed $pluginName. Reload Codex Desktop to open the handoff panel."

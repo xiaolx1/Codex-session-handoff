@@ -1,14 +1,10 @@
 # Codex Session Handoff
 
-<img src="codex-handoff/plugins/codex-handoff/assets/logo.svg" width="64" height="64" alt="Codex Session Handoff logo">
-
 [中文](README.md) · English
 
 **The overlay docks next to the Codex prompt box.** Check context usage and open the handoff card without leaving the composer.
 
 ![Handoff capsule and hover card beside the Codex prompt box (illustration)](docs/overlay-in-composer.png)
-
-![Updated hover card, confirmation card, and capsule (sample data)](docs/overlay-preview.png)
 
 A local Windows plugin for continuing a Codex Desktop task in a new chat. Before opening a new chat in the same project, the plugin saves a six-section `handoff.md` with the current requirements, progress, decisions, environment, verification results, and next action. The new chat reads that file to resume the work.
 
@@ -18,7 +14,14 @@ A local Windows plugin for continuing a Codex Desktop task in a new chat. Before
 
 ### Install and use
 
-Requires Windows, Codex Desktop, and Python 3.10+. From the checkout, run:
+Requires Windows x64, Codex Desktop, and Python 3.10+ on PATH.
+
+1. Download the Windows x64 ZIP from the [GitHub Release](https://github.com/xiaolx1/Codex-session-handoff/releases/latest) and extract the entire archive.
+2. Double-click Install.cmd to install the plugin and launch the overlay. Reload Codex Desktop after installation.
+
+The ZIP includes the prebuilt overlay. To start it again, run start_overlay.cmd in %LOCALAPPDATA%/CodexSessionHandoff/app/overlay. Before upgrading, exit the running overlay from its right-click menu.
+
+If you already have a source checkout, run:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\install_codex.ps1

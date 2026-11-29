@@ -1,14 +1,10 @@
 # Codex 会话交接
 
-<img src="codex-handoff/plugins/codex-handoff/assets/logo.svg" width="64" height="64" alt="Codex Session Handoff logo">
-
 中文 · [English](README.en.md)
 
 **浮窗停靠在 Codex 输入框旁。** 无需切换界面，写任务时就能看到上下文占用、打开交接卡。
 
 ![Codex 输入框旁的交接胶囊和悬停卡（示意图）](docs/overlay-in-composer.png)
-
-![新版悬停卡、确认卡和胶囊（示例数据）](docs/overlay-preview.png)
 
 这是一个 Windows 上的 Codex Desktop 本地插件。长任务要换窗时，原会话先保存六章 `handoff.md`，然后在同一项目里创建带版本号的新会话，例如 `项目 V1`。新会话从文件读取当前要求、进度、关键决定、运行环境、验证结果和下一步。
 
@@ -18,7 +14,14 @@
 
 ### 安装与使用
 
-需要 Windows、Codex Desktop 和 Python 3.10 或以上。在仓库目录运行：
+需要 Windows x64、Codex Desktop 和已加入 PATH 的 Python 3.10 或以上。
+
+1. 在 [GitHub Release](https://github.com/xiaolx1/Codex-session-handoff/releases/latest) 下载 Windows x64 ZIP，解压整个压缩包。
+2. 双击 Install.cmd 安装插件并启动浮窗。安装后重载 Codex Desktop。
+
+下载版已包含编译好的浮窗，不需要 Git。下次可从 %LOCALAPPDATA%/CodexSessionHandoff/app/overlay 运行 start_overlay.cmd。升级前先从右键菜单退出正在运行的浮窗。
+
+若你已克隆源码，也可以在仓库目录运行：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\install_codex.ps1
