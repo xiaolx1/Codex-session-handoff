@@ -4,6 +4,10 @@
 
 中文 · [English](README.en.md)
 
+**浮窗停靠在 Codex 输入框旁。** 无需切换界面，写任务时就能看到上下文占用、打开交接卡。
+
+![Codex 输入框旁的交接胶囊和悬停卡（示意图）](docs/overlay-in-composer.png)
+
 ![新版悬停卡、确认卡和胶囊（示例数据）](docs/overlay-preview.png)
 
 这是一个 Windows 上的 Codex Desktop 本地插件。长任务要换窗时，原会话先保存六章 `handoff.md`，然后在同一项目里创建带版本号的新会话，例如 `项目 V1`。新会话从文件读取当前要求、进度、关键决定、运行环境、验证结果和下一步。

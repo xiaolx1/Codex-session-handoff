@@ -4,6 +4,10 @@
 
 [中文](README.md) · English
 
+**The overlay docks next to the Codex prompt box.** Check context usage and open the handoff card without leaving the composer.
+
+![Handoff capsule and hover card beside the Codex prompt box (illustration)](docs/overlay-in-composer.png)
+
 ![Updated hover card, confirmation card, and capsule (sample data)](docs/overlay-preview.png)
 
 A local Windows plugin for continuing a Codex Desktop task in a new chat. Before opening a new chat in the same project, the plugin saves a six-section `handoff.md` with the current requirements, progress, decisions, environment, verification results, and next action. The new chat reads that file to resume the work.
