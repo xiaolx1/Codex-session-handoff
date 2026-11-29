@@ -16,8 +16,11 @@ A local Windows plugin for continuing a Codex Desktop task in a new chat. Before
 
 Requires Windows x64, Codex Desktop, and Python 3.10+ on PATH.
 
-1. Download the Windows x64 ZIP from the [GitHub Release](https://github.com/xiaolx1/Codex-session-handoff/releases/latest) and extract the entire archive.
-2. Double-click Install.cmd to install the plugin and launch the overlay. Reload Codex Desktop after installation.
+**Option 1 — Install with AI.** Send the prompt below to Codex, approve any prompts, then restart Codex Desktop.
+
+> Please download the latest Windows x64 ZIP from https://github.com/xiaolx1/Codex-session-handoff/releases/latest, extract the entire archive, and run Install.cmd to install the plugin and launch the overlay.
+
+**Option 2 — One-click installer.** Download the Windows x64 ZIP from the [GitHub Release](https://github.com/xiaolx1/Codex-session-handoff/releases/latest), extract the entire archive, double-click `Install.cmd`, then restart Codex Desktop.
 
 The ZIP includes the prebuilt overlay. To start it again, run start_overlay.cmd in %LOCALAPPDATA%/CodexSessionHandoff/app/overlay. Before upgrading, exit the running overlay from its right-click menu.
 

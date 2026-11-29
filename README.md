@@ -16,8 +16,11 @@
 
 需要 Windows x64、Codex Desktop 和已加入 PATH 的 Python 3.10 或以上。
 
-1. 在 [GitHub Release](https://github.com/xiaolx1/Codex-session-handoff/releases/latest) 下载 Windows x64 ZIP，解压整个压缩包。
-2. 双击 Install.cmd 安装插件并启动浮窗。安装后重载 Codex Desktop。
+**方式一：用 AI 安装。** 把下面这句话发给 Codex，按提示确认，然后重启 Codex Desktop。
+
+> 请从 https://github.com/xiaolx1/Codex-session-handoff/releases/latest 下载最新的 Windows x64 ZIP，完整解压后运行 Install.cmd，帮我安装并启动浮窗。
+
+**方式二：一键脚本安装。** 在 [GitHub Release](https://github.com/xiaolx1/Codex-session-handoff/releases/latest) 下载 Windows x64 ZIP，完整解压，双击 `Install.cmd`，然后重启 Codex Desktop。
 
 下载版已包含编译好的浮窗，不需要 Git。下次可从 %LOCALAPPDATA%/CodexSessionHandoff/app/overlay 运行 start_overlay.cmd。升级前先从右键菜单退出正在运行的浮窗。
 
