@@ -1,0 +1,35 @@
+# Codex Session Handoff
+
+<img src="codex-handoff/plugins/codex-handoff/assets/logo.svg" width="64" height="64" alt="Codex Session Handoff logo">
+
+[中文](README.md) · English
+
+![Updated hover card, confirmation card, and capsule (sample data)](docs/overlay-preview.png)
+
+A local Windows plugin for continuing a Codex Desktop task in a new chat. Before opening a new chat in the same project, the plugin saves a six-section `handoff.md` with the current requirements, progress, decisions, environment, verification results, and next action. The new chat reads that file to resume the work.
+
+- **One file per task.** The first handoff creates it. Later handoffs read and update it.
+- **Automatic source-chat archiving.** The plugin verifies delivery and waits for the active turn in the source chat to finish.
+- **Optional prompt-bar overlay.** See context usage and compaction count at a glance. The hover card shows context guidance, the post-compaction baseline, cache reuse, and uncached input. Select **交接** to preview the handoff and choose a mode before confirming.
+
+### Install and use
+
+Requires Windows, Codex Desktop, and Python 3.10+. From the checkout, run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\install_codex.ps1
+```
+
+Reload Codex Desktop and open **会话交接** from a chat, or ask Codex for a handoff. To start the optional overlay, run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\overlay\start_overlay.ps1
+```
+
+The overlay builds with the Windows .NET Framework 4.x compiler. Handoff files are stored locally under `session-handoff/tasks/` in the Codex data directory. The plugin redacts common credential patterns on save. You can review and edit the preview before handing off.
+
+## Tests
+
+```powershell
+python -m unittest discover -s tests -v
+```

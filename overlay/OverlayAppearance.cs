@@ -1,5 +1,4 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -8,11 +7,13 @@ using System.Windows.Forms;
 
 internal static class OverlayAppearance
 {
-    internal static readonly Color Surface = Color.FromArgb(27, 30, 36);
-    internal static readonly Color Field = Color.FromArgb(37, 42, 52);
     internal static readonly Color Ink = Color.FromArgb(241, 245, 249);
     internal static readonly Color Muted = Color.FromArgb(174, 184, 201);
-    internal static readonly Color Outline = Color.FromArgb(51, 56, 69);
+    internal static readonly Color CardSurface = Color.FromArgb(24, 24, 24);
+    internal static readonly Color CardOutline = Color.FromArgb(44, 44, 44);
+    internal static readonly Color CardTile = Color.FromArgb(28, 28, 28);
+    internal static readonly Color CardMuted = Color.FromArgb(161, 161, 161);
+    internal static readonly Color CardBlue = Color.FromArgb(59, 130, 246);
     private static readonly FontFamily CapsuleFont = new FontFamily("Microsoft YaHei UI");
 
     internal static string Text(Dictionary<string, object> data, string key)
@@ -99,7 +100,7 @@ internal static class OverlayAppearance
     internal static Rectangle ActionBounds(Size size, float scale)
     {
         int inset = (int)Math.Round(4 * scale);
-        int width = (int)Math.Round(42 * scale);
+        int width = (size.Width - (int)Math.Round(20 * scale)) / 2 - 2 * inset;
         return new Rectangle(size.Width - width - inset, inset, width, size.Height - 2 * inset);
     }
 
@@ -122,11 +123,18 @@ internal static class OverlayAppearance
         }
     }
 
-    private static string ContextPercent(Dictionary<string, object> health)
+    internal static double? Number(Dictionary<string, object> data, string key)
     {
-        double ratio;
-        return double.TryParse(Text(health, "context_ratio"), NumberStyles.Float, CultureInfo.InvariantCulture, out ratio)
-            ? ratio.ToString("0%", CultureInfo.InvariantCulture) : "";
+        double number;
+        if (double.TryParse(Text(data, key), NumberStyles.Float, CultureInfo.InvariantCulture, out number)
+            && !double.IsNaN(number) && !double.IsInfinity(number)) return number;
+        return null;
+    }
+
+    internal static string ContextPercent(Dictionary<string, object> health)
+    {
+        double? ratio = Number(health, "context_ratio");
+        return ratio.HasValue ? ratio.Value.ToString("0%", CultureInfo.InvariantCulture) : "—";
     }
 
     internal static void PaintCapsule(Graphics g, Size size, Dock dock, Dictionary<string, object> health, bool hover)
@@ -135,8 +143,8 @@ internal static class OverlayAppearance
         float scale = dock.Scale;
         Color lamp = CompressionLamp(health);
         using (GraphicsPath path = Rounded(new RectangleF(.5f, .5f, size.Width - 1, size.Height - 1), size.Height - 1))
-        using (Brush fill = new SolidBrush(hover ? Color.FromArgb(31, 35, 43) : Surface))
-        using (Pen edge = new Pen(Outline))
+        using (Brush fill = new SolidBrush(hover ? CardTile : CardSurface))
+        using (Pen edge = new Pen(CardOutline))
         {
             g.FillPath(fill, path);
             g.DrawPath(edge, path);
@@ -144,7 +152,9 @@ internal static class OverlayAppearance
         g.ScaleTransform(scale, scale);
         float height = size.Height / scale;
         float middle = height / 2;
-        float lampX = dock.Compact ? 9 : 12;
+        Rectangle action = ActionBounds(size, scale);
+        float statusX = (size.Width - action.Right) / scale;
+        float lampX = statusX + (dock.Compact ? 7 : 9);
         int alpha = 36 + (int)(24 * (1 + Math.Sin(Environment.TickCount / 450.0)));
         using (Brush halo = new SolidBrush(Color.FromArgb(alpha, lamp)))
         using (Brush dot = new SolidBrush(lamp))
@@ -156,10 +166,10 @@ internal static class OverlayAppearance
         string count = Text(health, "compaction_count");
         if (count.Length == 0) count = "—";
         if (Text(health, "count_incomplete") == "True") count += "+";
-        float badgeX = ActionBounds(size, scale).Left / scale - 24;
+        float badgeX = (size.Width / scale - 20) / 2;
         RectangleF badge = new RectangleF(badgeX, middle - 10, 20, 20);
-        using (Brush fill = new SolidBrush(Field))
-        using (Pen edge = new Pen(Outline, .75f))
+        using (Brush fill = new SolidBrush(CardTile))
+        using (Pen edge = new Pen(CardOutline, .75f))
         {
             g.FillEllipse(fill, badge);
             g.DrawEllipse(edge, badge);
@@ -167,38 +177,47 @@ internal static class OverlayAppearance
         RectangleF badgeLabel = badge;
         badgeLabel.Inflate(-3, 0);
         PaintCapsuleLabel(g, count, 11, badgeLabel, Ink);
-        float percentX = dock.Compact ? 16 : 21;
-        PaintCapsuleLabel(g, percentage.Length == 0 ? "—%" : percentage, 11,
-                          new RectangleF(percentX, 0, badge.Left - percentX - 4, height), Ink);
+        float percentX = lampX + 7;
+        float percentWidth = statusX + action.Width / scale - percentX - 1;
+        PaintCapsuleLabel(g, percentage == "—" ? "—%" : percentage, 11,
+                          new RectangleF(percentX, 0, percentWidth, height), Ink);
     }
 
-    internal static string HoverBody(Dictionary<string, object> snapshot)
+    internal static string Tokens(double? value)
     {
-        Dictionary<string, object> health = Map(snapshot, "health");
-        IEnumerable reasons = null;
-        if (health != null && health.ContainsKey("reasons")) reasons = health["reasons"] as IEnumerable;
-        List<string> lines = new List<string>();
-        if (reasons != null) foreach (object reason in reasons) lines.Add(Convert.ToString(reason));
-        string baseline = Text(health, "awaiting_post_compaction") == "True" ? "等待压后读数" : Tokens(Text(health, "post_compaction_input_tokens"));
-        string cache = Text(Map(health, "cache_averages"), "cache_hit_pct");
-        string percentage = ContextPercent(health);
-        string currentText = Tokens(Text(health, "current_input_tokens"));
-        if (percentage.Length > 0) currentText += " (" + percentage + ")";
-        lines.Add(string.Format("当前输入 {0}   ·   压后基线 {1}", currentText, baseline));
-        Dictionary<string, object> averages = Map(health, "cache_averages");
-        lines.Add("缓存复用 " + (cache.Length == 0 ? "—" : cache + "%"));
-        if (cache.Length > 0)
-            lines.Add("缓存输入 " + Tokens(Text(averages, "cached_input")) + " / 未缓存输入 " + Tokens(Text(averages, "uncached_input")));
-        if (Text(snapshot, "resolution") == "recent") lines.Add("按最近活跃会话定位");
-        lines.Add("点击「交接」按钮 → " + Text(snapshot, "next_title"));
-        return string.Join(Environment.NewLine, lines.ToArray());
+        return value.HasValue ? (value.Value / 1000).ToString("0.#", CultureInfo.InvariantCulture) + "K" : "—";
     }
 
-    private static string Tokens(string text)
+    internal static void CardBox(Graphics g, RectangleF area, float radius, Color face, Color edge)
     {
-        double value;
-        return double.TryParse(text, NumberStyles.Number, CultureInfo.InvariantCulture, out value)
-            ? (value / 1000).ToString("0.#", CultureInfo.InvariantCulture) + "K" : "—";
+        using (GraphicsPath box = Rounded(area, Math.Min(radius * 2, Math.Min(area.Width, area.Height))))
+        using (Brush fill = new SolidBrush(face))
+        {
+            g.FillPath(fill, box);
+            if (!edge.IsEmpty) using (Pen border = new Pen(edge, .75f)) g.DrawPath(border, box);
+        }
+    }
+
+    internal static void CardLabel(Graphics g, string text, RectangleF area, float size, Color color,
+                                   FontStyle weight = FontStyle.Regular, StringAlignment align = StringAlignment.Near)
+    {
+        using (Font font = new Font(CapsuleFont, size, weight, GraphicsUnit.Pixel))
+        using (Brush brush = new SolidBrush(color))
+        using (StringFormat format = StringFormat.GenericTypographic)
+        {
+            format.Alignment = align;
+            format.LineAlignment = StringAlignment.Center;
+            format.FormatFlags = StringFormatFlags.NoWrap;
+            format.Trimming = StringTrimming.EllipsisCharacter;
+            g.DrawString(text, font, brush, area, format);
+        }
+    }
+
+    internal static void CardLamp(Graphics g, float x, float y, string state)
+    {
+        Color color = Lamp(state);
+        using (Brush glow = new SolidBrush(Color.FromArgb(58, color))) g.FillEllipse(glow, x - 7, y - 7, 14, 14);
+        using (Brush dot = new SolidBrush(color)) g.FillEllipse(dot, x - 4, y - 4, 8, 8);
     }
 }
 
@@ -213,9 +232,9 @@ internal sealed class CapsuleActionButton : Button
         TabStop = false;
         FlatStyle = FlatStyle.Flat;
         FlatAppearance.BorderSize = 0;
-        FlatAppearance.MouseOverBackColor = Color.FromArgb(54, 64, 82);
-        FlatAppearance.MouseDownBackColor = Color.FromArgb(44, 51, 66);
-        BackColor = OverlayAppearance.Field;
+        FlatAppearance.MouseOverBackColor = OverlayAppearance.CardOutline;
+        FlatAppearance.MouseDownBackColor = Color.FromArgb(53, 53, 53);
+        BackColor = Color.FromArgb(36, 36, 36);
         ForeColor = OverlayAppearance.Ink;
         Cursor = Cursors.Hand;
         UseVisualStyleBackColor = false;
@@ -258,7 +277,7 @@ internal class FloatingCard : Form
         ShowInTaskbar = false;
         TopMost = true;
         StartPosition = FormStartPosition.Manual;
-        BackColor = OverlayAppearance.Surface;
+        BackColor = OverlayAppearance.CardSurface;
         ForeColor = OverlayAppearance.Ink;
         Font = new Font("Microsoft YaHei UI", 9);
     }
@@ -275,14 +294,208 @@ internal class FloatingCard : Form
         }
     }
 
-    internal void Place(Dock dock, int width, int height)
+    internal void Place(Dock dock, int width, int height, int radius = 10)
     {
         Rectangle screen = Screen.FromRectangle(dock.Bounds).WorkingArea;
         int w = (int)Math.Round(width * dock.Scale);
         int h = (int)Math.Round(height * dock.Scale);
-        int x = Math.Max(screen.Left, Math.Min(dock.Bounds.Right - w, screen.Right - w));
-        int y = Math.Max(screen.Top, dock.Bounds.Top - h - (int)Math.Round(8 * dock.Scale));
+        int centeredX = dock.Bounds.Left + (dock.Bounds.Width - w) / 2;
+        int x = Math.Max(screen.Left, Math.Min(centeredX, screen.Right - w));
+        int gap = (int)Math.Round(8 * dock.Scale);
+        int y = dock.Bounds.Top - h - gap;
+        if (y < screen.Top && dock.Bounds.Bottom + h + gap <= screen.Bottom) y = dock.Bounds.Bottom + gap;
+        y = Math.Max(screen.Top, y);
         Bounds = new Rectangle(x, y, w, h);
-        OverlayAppearance.Shape(this, 20 * dock.Scale);
+        OverlayAppearance.Shape(this, 2 * radius * dock.Scale);
+    }
+}
+
+internal sealed class CardButton : Button
+{
+    private readonly float scale;
+    private readonly bool primary, segment;
+    internal bool Selected { get; set; }
+
+    internal CardButton(string text, float scale, bool primary = false, bool segment = false)
+    {
+        this.scale = scale;
+        this.primary = primary;
+        this.segment = segment;
+        Text = AccessibleName = text;
+        FlatStyle = FlatStyle.Flat;
+        FlatAppearance.BorderSize = 0;
+        Cursor = Cursors.Hand;
+        UseVisualStyleBackColor = false;
+    }
+
+    protected override void OnPaint(PaintEventArgs args)
+    {
+        Graphics g = args.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+        g.Clear(segment ? OverlayAppearance.CardTile : OverlayAppearance.CardSurface);
+        bool hovered = Enabled && ClientRectangle.Contains(PointToClient(Cursor.Position));
+        Color fill = segment ? OverlayAppearance.CardTile : OverlayAppearance.CardSurface;
+        if (Selected || (hovered && !primary)) fill = OverlayAppearance.CardOutline;
+        if (primary && Enabled) fill = hovered ? Color.FromArgb(37, 107, 222) : OverlayAppearance.CardBlue;
+        if (primary && !Enabled) fill = OverlayAppearance.CardTile;
+        Color edge = segment || primary && Enabled ? Color.Empty : OverlayAppearance.CardOutline;
+        Color ink = !Enabled || segment && !Selected ? OverlayAppearance.CardMuted : OverlayAppearance.Ink;
+        g.ScaleTransform(scale, scale);
+        RectangleF box = new RectangleF(.5f, .5f, Width / scale - 1, Height / scale - 1);
+        OverlayAppearance.CardBox(g, box, 7, fill, edge);
+        OverlayAppearance.CardLabel(g, Text, box, 12, ink, primary || Selected ? FontStyle.Bold : FontStyle.Regular, StringAlignment.Center);
+        if (Focused && ShowFocusCues)
+        {
+            using (Pen focus = new Pen(OverlayAppearance.CardMuted) { DashStyle = DashStyle.Dot })
+            using (GraphicsPath shape = OverlayAppearance.Rounded(RectangleF.Inflate(box, -2, -2), 10)) g.DrawPath(focus, shape);
+        }
+    }
+}
+
+internal class HandoffCard : FloatingCard
+{
+    internal const int CardWidth = 344;
+    protected readonly Dock AnchorDock;
+
+    protected HandoffCard(Dock dock, bool passive) : base(passive)
+    {
+        AnchorDock = dock;
+        DoubleBuffered = true;
+        BackColor = OverlayAppearance.CardSurface;
+    }
+
+    protected int Dip(int value) { return (int)Math.Round(value * AnchorDock.Scale); }
+
+    protected void Arrange(Control control, int x, int y, int width, int height)
+    {
+        control.Bounds = Rectangle.FromLTRB(Dip(x), Dip(y), Dip(x + width), Dip(y + height));
+    }
+
+    protected void PlaceCard(int height) { Place(AnchorDock, CardWidth, height, 14); }
+
+    protected override void OnPaint(PaintEventArgs args)
+    {
+        args.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        args.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+        OverlayAppearance.CardBox(args.Graphics, new RectangleF(.5f, .5f, Width - 1, Height - 1),
+                                  14 * AnchorDock.Scale, BackColor, OverlayAppearance.CardOutline);
+    }
+
+    protected void PaintHeader(Graphics g, string state, string heading, string tag)
+    {
+        OverlayAppearance.CardLamp(g, 21, 24, state);
+        OverlayAppearance.CardLabel(g, heading, new RectangleF(34, 13, 176, 23), 14, OverlayAppearance.Ink, FontStyle.Bold);
+        RectangleF badge = new RectangleF(221, 13, 107, 21);
+        OverlayAppearance.CardBox(g, badge, 10, OverlayAppearance.CardTile, OverlayAppearance.CardOutline);
+        OverlayAppearance.CardLabel(g, tag, badge, 10.5f, OverlayAppearance.CardMuted, FontStyle.Regular, StringAlignment.Center);
+    }
+}
+
+internal sealed class HoverCard : HandoffCard
+{
+    private readonly CardButton go;
+    private Dictionary<string, object> snapshot;
+
+    internal HoverCard(Dock dock, Dictionary<string, object> snapshot, EventHandler handoff) : base(dock, true)
+    {
+        go = new CardButton("交接", dock.Scale, primary: true) { TabStop = false };
+        go.Click += handoff;
+        Controls.Add(go);
+        Arrange(go, 277, 209, 51, 27);
+        UpdateSnapshot(snapshot);
+        PlaceCard(248);
+    }
+
+    internal void UpdateSnapshot(Dictionary<string, object> data)
+    {
+        snapshot = data;
+        go.Enabled = OverlayAppearance.Text(snapshot, "id").Length > 0;
+        Invalidate();
+    }
+
+    protected override void OnPaint(PaintEventArgs args)
+    {
+        base.OnPaint(args);
+        Graphics g = args.Graphics;
+        g.ScaleTransform(AnchorDock.Scale, AnchorDock.Scale);
+        Dictionary<string, object> health = OverlayAppearance.Map(snapshot, "health");
+        Dictionary<string, object> cache = OverlayAppearance.Map(health, "cache_averages");
+        string state = OverlayAppearance.Text(health, "state");
+        string heading = state == "yellow" ? "建议压缩" : OverlayAppearance.StateTitle(state);
+        PaintHeader(g, state, heading, OverlayAppearance.CompressionTitle(health));
+
+        string reason = OverlayAppearance.Text(snapshot, "message");
+        object rawReasons;
+        if (reason.Length == 0 && health != null && health.TryGetValue("reasons", out rawReasons))
+        {
+            System.Collections.IEnumerable reasons = rawReasons as System.Collections.IEnumerable;
+            if (reasons != null) foreach (object item in reasons) { reason = Convert.ToString(item); break; }
+        }
+        if (state == "yellow" && (reason.Length == 0 || reason == "上下文偏高，可继续当前工作"))
+            reason = "当前步骤收尾后，可考虑压缩";
+        if (reason.Length == 0 && OverlayAppearance.Text(snapshot, "resolution") == "recent") reason = "按最近活跃会话定位";
+        if (reason.Length == 0) reason = state == "green" ? "当前会话可继续工作" : "等待会话状态更新";
+        Label(g, reason, 34, 36, 294, 21);
+
+        double? ratio = OverlayAppearance.Number(health, "context_ratio");
+        string usage = OverlayAppearance.Tokens(OverlayAppearance.Number(health, "current_input_tokens")) + " / "
+                     + OverlayAppearance.Tokens(OverlayAppearance.Number(health, "model_context_window"));
+        OverlayAppearance.CardLabel(g, "上下文 " + usage, new RectangleF(16, 60, 250, 19), 12, OverlayAppearance.Ink);
+        OverlayAppearance.CardLabel(g, OverlayAppearance.ContextPercent(health), new RectangleF(267, 60, 61, 19), 12,
+                                   OverlayAppearance.Ink, FontStyle.Bold, StringAlignment.Far);
+        Meter(g, new RectangleF(16, 83, 312, 6), ratio, Color.FromArgb(143, 143, 143));
+
+        double? hit = OverlayAppearance.Number(cache, "cache_hit_pct");
+        double? cached = OverlayAppearance.Number(cache, "cached_input");
+        double? uncached = OverlayAppearance.Number(cache, "uncached_input");
+        string baseline = OverlayAppearance.Tokens(OverlayAppearance.Number(health, "post_compaction_input_tokens"));
+        if (OverlayAppearance.Text(health, "awaiting_post_compaction") == "True") baseline = "等待压后读数";
+        else if (baseline == "—" && OverlayAppearance.Text(health, "compaction_count") == "0") baseline = "未压缩";
+        Tile(g, 16, "压后基线", baseline);
+        Tile(g, 123, "缓存复用", hit.HasValue ? hit.Value.ToString("0.#", CultureInfo.InvariantCulture) + "%" : "—");
+        Tile(g, 230, "新增输入", OverlayAppearance.Tokens(uncached));
+
+        Label(g, "缓存 " + OverlayAppearance.Tokens(cached), 16, 162, 84, 18);
+        OverlayAppearance.CardLabel(g, "新增 " + OverlayAppearance.Tokens(uncached), new RectangleF(244, 162, 84, 18),
+                                   11, OverlayAppearance.CardMuted, FontStyle.Regular, StringAlignment.Far);
+        double? share = cached.HasValue && uncached.HasValue && cached.Value + uncached.Value > 0
+            ? cached.Value / (cached.Value + uncached.Value) : (double?)null;
+        Meter(g, new RectangleF(101, 169, 142, 4), share, Color.FromArgb(108, 108, 108), Color.FromArgb(212, 212, 212));
+
+        using (Pen separator = new Pen(OverlayAppearance.CardOutline)) g.DrawLine(separator, 1, 197, 343, 197);
+        Label(g, "下一个会话", 16, 209, 65, 27);
+        RectangleF target = new RectangleF(82, 210, 186, 25);
+        OverlayAppearance.CardBox(g, target, 8, OverlayAppearance.CardTile, OverlayAppearance.CardOutline);
+        target.Inflate(-8, 0);
+        string title = OverlayAppearance.Text(snapshot, "next_title");
+        OverlayAppearance.CardLabel(g, title.Length == 0 ? "—" : "→ " + title, target, 11.5f, OverlayAppearance.Ink);
+    }
+
+    private static void Label(Graphics g, string text, int x, int y, int width, int height)
+    {
+        OverlayAppearance.CardLabel(g, text, new RectangleF(x, y, width, height), 11, OverlayAppearance.CardMuted);
+    }
+
+    private static void Tile(Graphics g, int x, string name, string value)
+    {
+        OverlayAppearance.CardBox(g, new RectangleF(x, 103, 98, 51), 9, OverlayAppearance.CardTile, OverlayAppearance.CardOutline);
+        Label(g, name, x + 10, 109, 78, 15);
+        OverlayAppearance.CardLabel(g, value, new RectangleF(x + 10, 126, 78, 22), value.Length > 5 ? 12 : 15,
+                                   OverlayAppearance.Ink, FontStyle.Bold);
+    }
+
+    private static void Meter(Graphics g, RectangleF track, double? ratio, Color fill, Color remainder = default(Color))
+    {
+        Color baseColor = ratio.HasValue && !remainder.IsEmpty ? remainder : OverlayAppearance.CardOutline;
+        OverlayAppearance.CardBox(g, track, track.Height / 2, baseColor, Color.Empty);
+        if (!ratio.HasValue) return;
+        float width = (float)Math.Min(1, Math.Max(0, ratio.Value)) * track.Width;
+        if (width > 0)
+        {
+            if (track.Width - width > 0 && track.Width - width < 1 && !remainder.IsEmpty) width = track.Width - 1;
+            track.Width = width;
+            OverlayAppearance.CardBox(g, track, track.Height / 2, fill, Color.Empty);
+        }
     }
 }

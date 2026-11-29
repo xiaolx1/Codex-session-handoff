@@ -17,11 +17,11 @@ internal sealed class Overlay : FloatingCard
     private readonly ContextMenuStrip menu;
     private readonly CapsuleActionButton action;
     private Dock dock;
-    private DateTime anchorAt, nextProbe, nextStatus, snapshotAt, confirmOpenedAt;
+    private DateTime anchorAt, nextProbe, nextStatus, confirmOpenedAt;
     private bool probing, fetching, hovering;
     private IntPtr hostWindow;
     private Dictionary<string, object> snapshot;
-    private FloatingCard hover;
+    private HoverCard hover;
     private ConfirmCard confirm;
 
     private Overlay(Bridge bridge) : base(true)
@@ -39,8 +39,6 @@ internal sealed class Overlay : FloatingCard
         Controls.Add(action);
         MouseEnter += EnterCapsule;
         action.MouseEnter += EnterCapsule;
-        MouseLeave += LeaveCapsule;
-        action.MouseLeave += LeaveCapsule;
         action.Click += delegate { OpenConfirm("regular", false); };
         action.MouseUp += delegate(object sender, MouseEventArgs args)
         {
@@ -118,6 +116,8 @@ internal sealed class Overlay : FloatingCard
         if (dock != null && (Native.IsIconic(hostWindow) || Native.ClientBounds(hostWindow) != dock.Host.Client))
             ClearDock();
         if (dock != null && DateTime.UtcNow - anchorAt > TimeSpan.FromSeconds(3)) ClearDock();
+        if (hover != null && !OverHoverArea(Cursor.Position)) HideHover();
+        if (hover == null && Visible && Bounds.Contains(Cursor.Position)) EnterCapsule(this, EventArgs.Empty);
         if (Visible) Invalidate();
         if (!probing && DateTime.UtcNow >= nextProbe)
         {
@@ -147,6 +147,7 @@ internal sealed class Overlay : FloatingCard
                 {
                     snapshot = null;
                     nextStatus = DateTime.MinValue;
+                    if (hover != null) hover.UpdateSnapshot(null);
                     if (confirm != null) confirm.Close();
                 }
                 dock = candidate;
@@ -219,6 +220,7 @@ internal sealed class Overlay : FloatingCard
         {
             snapshot = result;
             nextStatus = DateTime.MinValue;
+            if (hover != null) hover.UpdateSnapshot(snapshot);
             Invalidate();
         }
     }
@@ -233,14 +235,16 @@ internal sealed class Overlay : FloatingCard
             Dictionary<string, object> result = await Task.Run(delegate { return bridge.Status(source); });
             if (dock == null || dock.Host.Window != source.Window || dock.Host.Title != source.Title || IsDisposed) return;
             snapshot = result;
-            snapshotAt = DateTime.UtcNow;
-            if (hovering) UpdateHover();
+            if (hover != null) hover.UpdateSnapshot(snapshot);
             Invalidate();
         }
         catch (Exception)
         {
             if (dock != null && dock.Host.Window == source.Window && dock.Host.Title == source.Title)
+            {
                 snapshot = new Dictionary<string, object> { { "message", "无法读取会话状态，右键可刷新" } };
+                if (hover != null) hover.UpdateSnapshot(snapshot);
+            }
         }
         finally { fetching = false; }
     }
@@ -257,15 +261,21 @@ internal sealed class Overlay : FloatingCard
         if (hover == null) UpdateHover();
     }
 
-    private void LeaveCapsule(object sender, EventArgs args)
+    private bool OverHoverArea(Point cursor)
     {
-        if (Bounds.Contains(Cursor.Position)) return;
-        hovering = false;
-        HideHover();
+        if (Bounds.Contains(cursor) || hover.Bounds.Contains(cursor)) return true;
+        // Bridge the gap while moving from the capsule to the card's action button.
+        Rectangle card = hover.Bounds;
+        int left = Math.Max(Bounds.Left, card.Left);
+        int right = Math.Min(Bounds.Right, card.Right);
+        int top = Math.Min(Bounds.Bottom, card.Bottom);
+        int bottom = Math.Max(Bounds.Top, card.Top);
+        return right > left && bottom > top && Rectangle.FromLTRB(left, top, right, bottom).Contains(cursor);
     }
 
     private void HideHover()
     {
+        hovering = false;
         if (hover == null) return;
         hover.Dispose();
         hover = null;
@@ -273,20 +283,8 @@ internal sealed class Overlay : FloatingCard
 
     private void UpdateHover()
     {
-        HideHover();
         if (dock == null || confirm != null || menu.Visible || !Bounds.Contains(Cursor.Position)) return;
-        hover = new FloatingCard(true);
-        Dictionary<string, object> health = OverlayAppearance.Map(snapshot, "health");
-        string body = string.IsNullOrEmpty(OverlayAppearance.Text(snapshot, "id"))
-            ? OverlayAppearance.Text(snapshot, "message") : OverlayAppearance.HoverBody(snapshot);
-        Label title = new Label { Text = "●  " + OverlayAppearance.CompressionTitle(health),
-            ForeColor = OverlayAppearance.CompressionLamp(health), Location = new Point(12, 8), AutoSize = true };
-        Label details = new Label { Text = body, ForeColor = OverlayAppearance.Muted,
-            Dock = DockStyle.Fill, Padding = new Padding(12, 32, 12, 5) };
-        hover.Controls.Add(details);
-        hover.Controls.Add(title);
-        title.BringToFront();
-        hover.Place(dock, 320, Math.Max(72, 53 + 17 * body.Split('\n').Length));
+        hover = new HoverCard(dock, snapshot, delegate { OpenConfirm("regular", false); });
         hover.Show();
     }
 
@@ -420,61 +418,56 @@ internal sealed class Bridge : IDisposable
     }
 }
 
-internal sealed class ConfirmCard : FloatingCard
+internal sealed class ConfirmCard : HandoffCard
 {
     private readonly Dock anchor;
     private readonly Dictionary<string, object> source;
     private readonly Bridge bridge;
-    private readonly Label state, evidenceLabel, feedback;
+    private readonly Label evidenceLabel, feedback;
     private readonly TextBox title, evidence;
-    private readonly Button execute, preview, cancel;
-    private readonly FlowLayoutPanel modes, actions;
+    private readonly Panel evidenceFrame, modes;
+    private readonly CardButton execute, preview, cancel, regularMode, phaseMode, earlyMode;
     private readonly LinkLabel link, copyLink;
     private Form previewWindow;
     private string mode, url;
     private bool delivered;
     internal bool Busy { get; private set; }
 
-    internal ConfirmCard(Dock anchor, Dictionary<string, object> source, Bridge bridge, string mode) : base(false)
+    internal ConfirmCard(Dock anchor, Dictionary<string, object> source, Bridge bridge, string mode) : base(anchor, false)
     {
         this.anchor = anchor;
         this.source = source;
         this.bridge = bridge;
-        TableLayoutPanel layout = new TableLayoutPanel {
-            Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 1, Padding = new Padding(Dip(10)),
-            AutoScroll = true, BackColor = OverlayAppearance.Surface
-        };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        Controls.Add(layout);
-        state = Row(layout, new Label { AutoSize = true });
-        string hint = OverlayAppearance.Text(source, "resolution") == "recent" ? "（最近活跃）" : "";
-        Row(layout, new Label { Text = "源会话" + hint + " · " + OverlayAppearance.Text(source, "title"),
-            ForeColor = OverlayAppearance.Muted, AutoEllipsis = true, Height = Dip(20) });
-        title = Row(layout, Field(OverlayAppearance.Text(source, "next_title"), false));
-        title.AccessibleName = "新会话标题";
-        modes = Row(layout, Buttons());
-        modes.Controls.Add(Button("常规", delegate { SetMode("regular"); }));
-        modes.Controls.Add(Button("阶段收尾", delegate { SetMode("phase_close"); }));
-        modes.Controls.Add(Button("提前止损", delegate { SetMode("early_stop"); }));
-        evidenceLabel = Row(layout, new Label { Text = "已排除方案、失败证据与下一步验证", AutoSize = true });
-        evidence = Row(layout, Field("", true));
-        evidence.AccessibleName = evidenceLabel.Text;
-        actions = Row(layout, Buttons());
-        execute = Button("确认交接", async delegate { await Run(false); });
-        execute.BackColor = Color.FromArgb(41, 80, 169);
-        preview = Button("预览", async delegate { await Run(true); });
-        cancel = Button("取消", delegate { Close(); });
-        actions.Controls.AddRange(new Control[] { execute, preview, cancel });
-        feedback = Row(layout, new Label { AutoSize = true, ForeColor = OverlayAppearance.Muted, Visible = false,
-            MaximumSize = new Size(Dip(350), 0) });
-        FlowLayoutPanel links = Row(layout, Buttons());
-        link = new LinkLabel { Text = "打开新会话", AutoSize = true, LinkColor = Color.LightSkyBlue, Visible = false };
-        copyLink = new LinkLabel { Text = "复制链接", AutoSize = true, LinkColor = Color.LightSkyBlue, Visible = false };
-        links.Controls.AddRange(new Control[] { link, copyLink });
+        Panel titleFrame = InputFrame(OverlayAppearance.Text(source, "next_title"), "新会话标题", false, out title);
+        Controls.Add(titleFrame);
+        Arrange(titleFrame, 16, 68, 312, 32);
+
+        modes = new Panel { BackColor = OverlayAppearance.CardSurface };
+        modes.Paint += delegate(object sender, PaintEventArgs args) { Frame(args.Graphics, modes.ClientSize, OverlayAppearance.CardTile); };
+        Controls.Add(modes);
+        Arrange(modes, 16, 112, 312, 34);
+        regularMode = Action("常规", delegate { SetMode("regular"); }, segment: true);
+        phaseMode = Action("阶段收尾", delegate { SetMode("phase_close"); }, segment: true);
+        earlyMode = Action("提前止损", delegate { SetMode("early_stop"); }, segment: true);
+        modes.Controls.AddRange(new Control[] { regularMode, phaseMode, earlyMode });
+        Arrange(regularMode, 4, 4, 100, 26);
+        Arrange(phaseMode, 106, 4, 100, 26);
+        Arrange(earlyMode, 208, 4, 100, 26);
+
+        evidenceLabel = new Label { Text = "已排除方案、失败证据与下一步验证", ForeColor = OverlayAppearance.CardMuted };
+        evidenceFrame = InputFrame("", evidenceLabel.Text, true, out evidence);
+
+        preview = Action("预览", async delegate { await Run(true); });
+        cancel = Action("取消", delegate { Close(); });
+        execute = Action("确认创建", async delegate { await Run(false); }, primary: true);
+        feedback = new Label { ForeColor = OverlayAppearance.CardMuted, AutoEllipsis = true, Visible = false };
+        link = new LinkLabel { Text = "打开新会话", LinkColor = Color.LightSkyBlue, Visible = false };
+        copyLink = new LinkLabel { Text = "复制链接", LinkColor = Color.LightSkyBlue, Visible = false };
+        Controls.AddRange(new Control[] { evidenceLabel, evidenceFrame, preview, cancel, execute, feedback, link, copyLink });
         link.LinkClicked += delegate
         {
             try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
-            catch (System.ComponentModel.Win32Exception) { feedback.Text = "无法打开链接，可以复制后使用"; }
+            catch (System.ComponentModel.Win32Exception) { ShowMessage("无法打开链接，可以复制后使用"); }
         };
         copyLink.LinkClicked += delegate { Copy(url); };
         KeyPreview = true;
@@ -484,57 +477,99 @@ internal sealed class ConfirmCard : FloatingCard
         ActiveControl = title;
     }
 
-    private int Dip(int value) { return (int)Math.Round(value * anchor.Scale); }
-
-    private T Row<T>(TableLayoutPanel layout, T control) where T : Control
+    private void Frame(Graphics g, Size size, Color color)
     {
-        int row = layout.RowCount - 1;
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.RowCount++;
-        control.Dock = DockStyle.Top;
-        control.Margin = new Padding(0, Dip(2), 0, Dip(2));
-        layout.Controls.Add(control, 0, row);
-        return control;
+        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        OverlayAppearance.CardBox(g, new RectangleF(.5f, .5f, size.Width - 1, size.Height - 1), Dip(8), color, OverlayAppearance.CardOutline);
     }
 
-    private FlowLayoutPanel Buttons()
+    private Panel InputFrame(string value, string label, bool multiline, out TextBox field)
     {
-        return new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = Padding.Empty };
+        Color inputColor = OverlayAppearance.CardTile;
+        Panel panel = new Panel { BackColor = OverlayAppearance.CardSurface };
+        TextBox box = new TextBox { Text = value, AccessibleName = label, Multiline = multiline,
+            MaxLength = multiline ? 4000 : 200, BackColor = inputColor, ForeColor = OverlayAppearance.Ink,
+            BorderStyle = BorderStyle.None, ScrollBars = multiline ? ScrollBars.Vertical : ScrollBars.None };
+        panel.Controls.Add(box);
+        panel.Paint += delegate(object sender, PaintEventArgs args) { Frame(args.Graphics, panel.ClientSize, inputColor); };
+        panel.Resize += delegate
+        {
+            int margin = Dip(10);
+            int height = multiline ? Math.Max(0, panel.Height - Dip(12)) : box.PreferredHeight;
+            box.Bounds = new Rectangle(margin, (panel.Height - height) / 2, Math.Max(0, panel.Width - 2 * margin), height);
+        };
+        field = box;
+        return panel;
     }
 
-    private TextBox Field(string value, bool multiline)
+    private CardButton Action(string label, EventHandler handler, bool primary = false, bool segment = false)
     {
-        return new TextBox { Text = value, Multiline = multiline, Height = Dip(multiline ? 47 : 24),
-            MaxLength = multiline ? 4000 : 200, BackColor = OverlayAppearance.Field, ForeColor = OverlayAppearance.Ink,
-            BorderStyle = BorderStyle.FixedSingle };
-    }
-
-    private Button Button(string label, EventHandler handler)
-    {
-        Button button = new Button { Text = label, AutoSize = true, BackColor = OverlayAppearance.Field,
-            ForeColor = OverlayAppearance.Ink, FlatStyle = FlatStyle.Flat, Padding = new Padding(Dip(3), 0, Dip(3), 0) };
-        button.FlatAppearance.BorderColor = OverlayAppearance.Outline;
+        CardButton button = new CardButton(label, anchor.Scale, primary, segment);
         button.Click += handler;
         return button;
+    }
+
+    protected override void OnPaint(PaintEventArgs args)
+    {
+        base.OnPaint(args);
+        Graphics g = args.Graphics;
+        g.ScaleTransform(anchor.Scale, anchor.Scale);
+        Dictionary<string, object> health = OverlayAppearance.Map(source, "health");
+        string reading = OverlayAppearance.Tokens(OverlayAppearance.Number(health, "current_input_tokens"));
+        string percentage = OverlayAppearance.ContextPercent(health);
+        PaintHeader(g, OverlayAppearance.Text(health, "state"), "确认交接", reading + " · " + percentage);
+        string origin = OverlayAppearance.Text(source, "title");
+        string hint = OverlayAppearance.Text(source, "resolution") == "recent" ? "（最近活跃）" : "";
+        OverlayAppearance.CardLabel(g, "源会话" + hint + " · " + origin, new RectangleF(34, 34, 294, 17),
+                                   11, OverlayAppearance.CardMuted);
+        OverlayAppearance.CardLabel(g, "在同项目创建新会话并投递 handoff.md", new RectangleF(34, 50, 294, 17),
+                                   11, OverlayAppearance.CardMuted);
+    }
+
+    protected override void OnShown(EventArgs args)
+    {
+        base.OnShown(args);
+        title.Select(title.TextLength, 0);
     }
 
     private void SetMode(string value)
     {
         mode = value;
-        string current = OverlayAppearance.Text(OverlayAppearance.Map(source, "health"), "state");
-        string action = mode == "early_stop" ? "  ·  提前止损" : mode == "phase_close" ? "  ·  阶段收尾" : "";
-        state.Text = "●  " + OverlayAppearance.StateTitle(current) + action;
-        state.ForeColor = OverlayAppearance.Lamp(current);
-        evidence.Visible = evidenceLabel.Visible = mode == "early_stop";
+        regularMode.Selected = mode == "regular";
+        phaseMode.Selected = mode == "phase_close";
+        earlyMode.Selected = mode == "early_stop";
+        modes.Invalidate(true);
+        evidenceFrame.Visible = evidenceLabel.Visible = mode == "early_stop";
         ResizeCard();
     }
 
     private void ResizeCard()
     {
-        int height = 153 + (mode == "early_stop" ? 69 : 0);
-        if (feedback.Visible) height += 45;
-        if (link.Visible) height += 26;
-        Place(anchor, 380, height);
+        int row = 158;
+        if (mode == "early_stop")
+        {
+            Arrange(evidenceLabel, 16, row, 312, 17);
+            Arrange(evidenceFrame, 16, row + 20, 312, 46);
+            row += 77;
+        }
+        Arrange(preview, 16, row, 50, 28);
+        Arrange(cancel, 203, row, 50, 28);
+        Arrange(execute, 261, row, 67, 28);
+        row += 28;
+        if (feedback.Text.Length > 0)
+        {
+            Size size = TextRenderer.MeasureText(feedback.Text, feedback.Font, new Size(Dip(312), int.MaxValue), TextFormatFlags.WordBreak);
+            int linesHeight = Math.Min(72, Math.Max(18, (int)Math.Ceiling(size.Height / anchor.Scale)));
+            Arrange(feedback, 16, row + 10, 312, linesHeight);
+            row += 10 + linesHeight;
+        }
+        if (!string.IsNullOrEmpty(url) && IsHandoffLink(url))
+        {
+            Arrange(link, 16, row + 7, 120, 19);
+            Arrange(copyLink, 142, row + 7, 85, 19);
+            row += 26;
+        }
+        PlaceCard(row + 13);
     }
 
     internal bool HasFocusWindow(IntPtr window)
@@ -634,7 +669,8 @@ internal sealed class ConfirmCard : FloatingCard
             StartPosition = FormStartPosition.CenterParent, ShowInTaskbar = false, TopMost = true };
         TextBox document = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
             Dock = DockStyle.Fill, Text = markdown.Replace("\r\n", "\n").Replace("\n", "\r\n"), Font = Font };
-        Button copy = Button("复制 Markdown", delegate { if (Copy(markdown)) ShowMessage("已复制 Markdown"); });
+        Button copy = new Button { Text = "复制 Markdown" };
+        copy.Click += delegate { if (Copy(markdown)) ShowMessage("已复制 Markdown"); };
         copy.Dock = DockStyle.Bottom;
         previewWindow.Controls.Add(document);
         previewWindow.Controls.Add(copy);
