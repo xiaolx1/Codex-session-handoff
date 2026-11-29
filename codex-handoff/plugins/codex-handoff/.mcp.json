@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "codex_handoff": {
+      "type": "stdio",
+      "command": "python",
+      "args": [
+        "-B",
+        "-X",
+        "utf8",
+        "${PLUGIN_ROOT}/bin/server.py"
+      ],
+      "cwd": "${PLUGIN_ROOT}"
+    }
+  }
+}

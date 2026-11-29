@@ -1,0 +1,20 @@
+{
+  "name": "codex-handoff-local",
+  "interface": {
+    "displayName": "Session Handoff (Local)"
+  },
+  "plugins": [
+    {
+      "name": "codex-handoff",
+      "source": {
+        "source": "local",
+        "path": "./plugins/codex-handoff"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

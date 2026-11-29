@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="zh-CN" data-host="codex">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>会话交接</title>
+<style>
+:root{color-scheme:light dark;font:13px/1.5 var(--font-sans,system-ui,sans-serif);font-variant-numeric:tabular-nums;
+--bg:var(--color-background-primary,light-dark(#fff,#202124));--surface:var(--color-background-secondary,light-dark(#f6f7f8,#292a2e));
+--ink:var(--color-text-primary,light-dark(#151619,#f4f4f5));--muted:var(--color-text-secondary,light-dark(#525862,#afb3bc));
+--line:var(--color-border-primary,light-dark(#dfe2e7,#43454b));--accent:light-dark(#183036,#bde9da);--radius:10px;color:var(--ink)}
+*{box-sizing:border-box}body{margin:0;padding:10px}main{max-width:560px;margin:auto;background:var(--bg);border:1px solid var(--line);border-radius:var(--radius);padding:15px;box-shadow:0 7px 24px #0001}
+header,.row,.cache,.target,.confirm{display:flex;align-items:center;gap:8px}header .hero{flex:1;min-width:0}h1{margin:0;font-size:15px}p{margin:0;color:var(--muted)}.lamp{--lamp:#828894;width:12px;height:12px;background:var(--lamp);color:var(--lamp);border-radius:50%;margin:0 5px;flex:none;animation:breathe 3s infinite}
+[data-state=green]{--lamp:#19865c}[data-state=red]{--lamp:#e5484d}[data-state=yellow]{--lamp:#bd8100}[data-state=orange]{--lamp:#ec6719}
+@keyframes breathe{50%{box-shadow:0 0 0 5px color-mix(in srgb,currentColor 19%,transparent)}}@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+button,input,textarea,select{font:inherit;color:inherit;background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:6px 8px}button{cursor:pointer}button:hover{border-color:var(--accent)}button:disabled{opacity:.55;cursor:default}button:focus-visible,input:focus-visible,textarea:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.icon{display:grid;place-items:center;width:34px;height:34px;padding:0;flex:none}.primary{background:var(--accent);color:light-dark(white,#151619);border-color:transparent}.icon svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin:12px 0 7px}.metric{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:6px 8px;min-width:0}.metric span,.cache{color:var(--muted);font-size:11px}.metric strong{display:block;overflow-wrap:anywhere}progress{display:block;width:100%;height:4px;accent-color:var(--accent);margin-top:4px}.cache{flex-wrap:wrap}.cache progress{width:60px;appearance:none;background:var(--line);border:0;border-radius:4px;overflow:hidden}.cache progress::-webkit-progress-bar{background:var(--line)}.cache progress::-webkit-progress-value{background:var(--accent)}
+.target{margin-top:12px;padding-top:10px;border-top:1px solid var(--line)}.target label{display:flex;align-items:center;gap:7px;flex:1;min-width:0}.target input{width:100%;min-width:0}.pills{display:flex;gap:6px;flex-wrap:wrap;margin:9px 0}.pills button{border-radius:999px;font-size:11px}.pills button[aria-pressed=true]{border-color:var(--accent)}
+.confirm{flex-wrap:wrap;margin-top:8px;padding:8px;background:var(--surface);border-radius:var(--radius);animation:reveal .16s ease-out}.confirm span{flex:1;min-width:110px;overflow-wrap:anywhere}@keyframes reveal{from{opacity:0;transform:translateY(-3px)}}
+details{border-top:1px solid var(--line);padding-top:8px}summary{cursor:pointer;color:var(--muted)}.settings{padding-top:8px}label.field{display:grid;gap:4px;margin:0 0 8px}.row .field{flex:1}textarea,select{width:100%;min-width:0}textarea{resize:vertical}#preview{min-height:190px}#evidenceBox{margin:6px 0}#feedback,#success{margin-top:8px;overflow-wrap:anywhere}#success a{color:var(--accent)}[hidden]{display:none!important}.notice{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:8px;background:var(--surface);padding:6px;border-radius:8px}.notice button{padding:2px 6px}
+</style>
+</head>
+<body><main>
+<header><span id="lamp" class="lamp" aria-hidden="true"></span><div class="hero"><h1 id="state">正在读取会话</h1><p id="reason" role="status"></p></div>
+<button id="refresh" class="icon" title="刷新状态" aria-label="刷新状态"><svg viewBox="0 0 24 24"><path d="M20 8a8 8 0 1 0 0 8M20 3v5h-5"/></svg></button></header>
+<div id="notice" class="notice" hidden><span id="noticeText"></span><button id="dismiss" aria-label="关闭本次提醒">×</button></div>
+<section class="metrics" aria-label="会话指标">
+<div class="metric"><span>当前输入</span><strong id="input">—</strong><progress id="water" max="100" value="0" aria-label="窗口占用"></progress></div>
+<div class="metric"><span>压后基线</span><strong id="baseline">未压缩</strong></div>
+<div class="metric"><span>累计压缩</span><strong id="compactions">0 次</strong></div>
+</section>
+<div id="cache" class="cache" hidden><span id="cacheText"></span><progress id="cacheBar" max="100" aria-label="缓存复用比例"></progress></div>
+<div class="target"><label><span aria-hidden="true">→</span><input id="title" aria-label="新会话标题" placeholder="新会话标题"></label>
+<button id="handoff" class="icon primary" title="交接新会话" aria-label="交接新会话"><svg viewBox="0 0 24 24"><path d="M3 12h14m-5-5 5 5-5 5M21 5v14"/></svg></button></div>
+<div id="confirmation" class="confirm" hidden><span id="confirmText"></span><button id="create" class="primary">确认创建</button><button id="cancel">取消</button></div>
+<div class="pills"><button id="phase" aria-pressed="false">阶段收尾交接</button><button id="early" aria-pressed="false">提前止损交接</button><button id="generate">预览 6 章节</button><button id="defer">本轮结束后交接</button></div>
+<label id="evidenceBox" class="field" hidden>已排除方案、失败证据与下一步验证动作<textarea id="evidence" rows="3"></textarea></label>
+<details id="drawer"><summary>设置与 6 章节预览</summary><div class="settings">
+<label class="field">源会话<select id="source"></select></label>
+<div class="row"><label class="field">最近轮次<select id="turns"><option>6</option><option selected>8</option><option>10</option></select></label>
+
+</div>
+<label class="field">补充备注<textarea id="note" rows="2"></textarea></label>
+<label class="field">六章节 Markdown <span id="count"></span><textarea id="preview" spellcheck="false"></textarea></label>
+<button id="copy">复制 Markdown</button>
+</div></details>
+<p id="feedback" role="status"></p><div id="success"></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const sourceKey = 'thread_id';
+const requests = new Map();
+let sequence = 0;
+let hostReady = false;
+let sawHostResult = false;
+let busy = false;
+let polling = false;
+let source = '';
+let generation = 0;
+let mode = '';
+let latest = {};
+let titleEdited = false;
+let previewKey = '';
+const send = message => window.parent.postMessage({jsonrpc: '2.0', ...message}, '*');
+
+function rpc(method, params) {
+    return new Promise((resolve, reject) => {
+        const id = ++sequence;
+        const timer = setTimeout(() => {
+            requests.delete(id);
+            reject(Error('宿主响应超时，请检查交接状态'));
+        }, method === 'tools/call' && params.name === 'handoff_execute' ? 150000 : 30000);
+        requests.set(id, {resolve, reject, timer});
+        send({id, method, params});
+    });
+}
+
+function theme(context = {}) {
+    for (const [key, value] of Object.entries(context.styles?.variables || {})) {
+        document.documentElement.style.setProperty(key, value);
+    }
+    if (['light', 'dark'].includes(context.theme)) document.documentElement.style.colorScheme = context.theme;
+}
+
+function info(data) {
+    latest = data;
+    const selected = data.current.id;
+    if (!source) source = selected;
+    const choices = [...data.threads, ...data.recent_threads];
+    const rows = new Map([data.current, ...choices].map(row => [row.id, row]));
+    $('source').replaceChildren(...Array.from(rows, ([id, row]) =>
+        new Option([row.display_title || row.title || id, row.cwd].filter(Boolean).join(' · '), id)));
+    $('source').value = source;
+    if (!titleEdited && $('confirmation').hidden) $('title').value = data.next_title;
+    paint(data.health);
+}
+
+const k = value => value == null ? '—' : new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 1}).format(value / 1000) + 'K';
+function paint(health = latest.health || {}) {
+    const titles = {gray:'等待有效上下文读数',green:'继续工作',yellow:'上下文偏高',
+        orange:'准备收尾',red:'本轮结束后交接'};
+    const lamp = Object.hasOwn(titles, health.state) ? health.state : 'gray';
+    $('lamp').dataset.state = lamp;
+    $('state').textContent = titles[lamp];
+    $('reason').textContent = (health.reasons || []).join(' · ');
+    const current = health.current_input_tokens;
+    const ratio = health.context_ratio == null ? null : health.context_ratio * 100;
+    $('input').textContent = k(current) + (ratio == null ? '' : ' · ' + ratio.toFixed(1) + '%');
+    $('water').hidden = ratio == null;
+    $('water').value = ratio || 0;
+    $('baseline').textContent = health.awaiting_post_compaction ? '等待压后读数'
+        : health.post_compaction_input_tokens == null ? '未压缩' : k(health.post_compaction_input_tokens);
+    $('compactions').textContent = (health.compaction_count || 0) + (health.count_incomplete ? ' 次以上' : ' 次');
+    const avg = health.cache_averages || {};
+    $('cache').hidden = avg.cache_hit_pct == null;
+    if (!$('cache').hidden) {
+        $('cacheText').textContent = '缓存复用 ' + avg.cache_hit_pct.toFixed(1) + '% · 缓存输入 ' + k(avg.cached_input) + ' / 未缓存输入 ' + k(avg.uncached_input);
+        $('cacheBar').value = avg.cache_hit_pct;
+    }
+    if (lamp !== 'yellow' && lamp !== 'orange') $('notice').hidden = true;
+    if ((lamp === 'yellow' && health.yellow_once_active) || (lamp === 'orange' && health.orange_once_active)) {
+        $('noticeText').textContent = lamp === 'orange' ? '当前步骤结束时确认进度已记录' : '上下文偏高，可继续当前工作';
+        $('notice').hidden = false;
+    }
+}
+
+window.addEventListener('message', event => {
+    if (event.source !== window.parent || event.data?.jsonrpc !== '2.0') return;
+    const message = event.data;
+    if (!message.method && requests.has(message.id)) {
+        const pending = requests.get(message.id);
+        clearTimeout(pending.timer);
+        requests.delete(message.id);
+        if (message.error) pending.reject(Error(message.error.message));
+        else pending.resolve(message.result);
+    } else if (message.method === 'ping' && message.id != null) {
+        send({id:message.id,result:{}});
+    } else if (message.method === 'ui/notifications/host-context-changed') {
+        theme(message.params?.hostContext || message.params);
+    } else if (message.method === 'ui/notifications/tool-input' && !source) {
+        source = message.params?.arguments?.[sourceKey] || '';
+    } else if (message.method === 'ui/notifications/tool-result' && !sawHostResult) {
+        sawHostResult = true;
+        const data = message.params?.structuredContent;
+        if (!busy && !latest.current && data?.current) info(data);
+        else if (data?.error && !latest.current) $('feedback').textContent = data.error;
+    }
+});
+
+async function call(name, args = {}) {
+    const result = await rpc('tools/call', {name, arguments:args});
+    const data = result.structuredContent || {};
+    if (result.isError && !data.url) throw Error(data.error || '操作失败');
+    return data;
+}
+
+function metadata() {
+    return source ? {[sourceKey]:source} : {};
+}
+
+async function refresh(quiet = false) {
+    if (!hostReady || busy || polling) return;
+    polling = true;
+    const version = generation;
+    try {
+        const data = await call('handoff_status', metadata());
+        if (version === generation) info(data);
+    } catch (error) {
+        if (!quiet) $('feedback').textContent = error.message;
+    } finally {
+        polling = false;
+        if (version !== generation && !latest.current) refresh();
+    }
+}
+
+function draft() {
+    return {...metadata(), max_turns:Number($('turns').value), custom_note:$('note').value,
+        target_title:$('title').value.trim(), trigger_type:mode || latest.health?.trigger_type || 'regular',
+        excluded_attempts:$('evidence').value};
+}
+
+async function run(action) {
+    if (busy || !hostReady || !latest.current) return;
+    busy = true;
+    generation += 1;
+    $('feedback').textContent = '处理中…';
+    const controls = document.querySelectorAll('button, select, input, textarea');
+    controls.forEach(control => control.disabled = true);
+    try { await action(); }
+    catch (error) { $('feedback').textContent = error.message; }
+    finally {
+        busy = false;
+        controls.forEach(control => control.disabled = false);
+    }
+}
+
+async function generate() {
+    $('drawer').open = true;
+    const args = draft();
+    const data = await call('handoff_preview', args);
+    $('preview').value = data.handoff_markdown;
+    $('count').textContent = '已脱敏 ' + data.redacted_count + ' 处';
+    previewKey = JSON.stringify(args);
+    $('feedback').textContent = '预览已生成';
+}
+
+function selectMode(next) {
+    mode = next;
+    $('phase').setAttribute('aria-pressed', String(mode === 'phase_close'));
+    $('early').setAttribute('aria-pressed', String(mode === 'early_stop'));
+    $('evidenceBox').hidden = mode !== 'early_stop';
+    $('confirmation').hidden = true;
+    paint();
+}
+
+function confirmation() {
+    if (busy || !latest.current || !$('title').value.trim()) return;
+    $('confirmText').textContent = '确认交接为「' + $('title').value.trim() + '」？';
+    $('confirmation').hidden = false;
+    $('create').focus();
+}
+
+$('title').oninput = () => { titleEdited = true; $('confirmation').hidden = true; };
+$('refresh').onclick = () => refresh();
+$('dismiss').onclick = () => { $('notice').hidden = true; };
+$('handoff').onclick = confirmation;
+$('cancel').onclick = () => selectMode('');
+$('phase').onclick = () => { selectMode('phase_close'); run(generate); };
+$('early').onclick = () => { selectMode('early_stop'); $('evidence').focus(); };
+$('generate').onclick = () => run(generate);
+$('defer').onclick = () => run(async () => {
+    info(await call('handoff_defer', metadata()));
+    $('feedback').textContent = '已标记本轮结束后交接';
+});
+$('source').onchange = () => {
+    source = $('source').value;
+    generation += 1;
+    latest = {};
+    titleEdited = false;
+    previewKey = '';
+    $('preview').value = $('title').value = $('evidence').value = $('note').value = $('count').textContent = '';
+    selectMode('');
+    refresh();
+};
+$('copy').onclick = async () => {
+    if (!$('preview').value) return;
+    try { await navigator.clipboard.writeText($('preview').value); }
+    catch {
+        $('preview').select();
+        if (!document.execCommand('copy')) {
+            $('feedback').textContent = '请选择并复制预览文本';
+            return;
+        }
+    }
+    $('feedback').textContent = '已复制 Markdown';
+};
+$('create').onclick = () => run(async () => {
+    const args = draft();
+    const edited = previewKey === JSON.stringify(args) && $('preview').value.trim();
+    if (edited) {
+        args.handoff_markdown = edited;
+        delete args.custom_note;
+    }
+    const result = await call('handoff_execute', args);
+    $('confirmation').hidden = true;
+    if (result?.url) {
+        const link = document.createElement('a');
+        link.href = result.url;
+        link.textContent = (result.error ? '查看已创建会话 · ' : '打开新会话 · ') + result.title;
+        $('success').replaceChildren(link);
+    }
+    $('feedback').textContent = result?.error || result?.warning || (result?.url
+        ? (result.delivery_confirmed ? '交接包已到达新会话。' : '交接包已入队，等待新会话接收。') + (result.archive_message || '')
+        : '已通过宿主发送。');
+});
+
+(async () => {
+    try {
+        const data = await rpc('ui/initialize', {protocolVersion:'2026-01-26',
+            appInfo:{name:'codex-handoff',version:'1.0.0'},appCapabilities:{}});
+        theme(data.hostContext);
+        send({method:'ui/notifications/initialized',params:{}});
+        hostReady = true;
+        setTimeout(() => { if (!latest.current && !sawHostResult) refresh(); }, 300);
+        setInterval(() => { if (!document.hidden) refresh(Boolean(latest.current)); }, 5000);
+        document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(true); });
+    } catch (error) { $('feedback').textContent = error.message; }
+})();
+</script>
+</body></html>
