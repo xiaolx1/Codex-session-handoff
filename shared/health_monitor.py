@@ -193,16 +193,18 @@ class HealthMonitor:
         fresh.notified = old.notified.copy()
         return fresh
 
-    def defer_handoff(self, path, endpoint):
+    def defer_handoff(self, path, endpoint, enabled=True):
         if not path:
             raise ValueError('无法识别会话日志路径')
-        state = self.scan(path, endpoint)
         marker = self.pending_path((endpoint, os.path.normcase(str(Path(path).resolve()))))
         if marker is None:
             raise ValueError('无法保存待交接状态')
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.with_suffix('.manual').touch(exist_ok=True)
-        state.pending_recorded = True
+        manual = marker.with_suffix('.manual')
+        if enabled:
+            manual.parent.mkdir(parents=True, exist_ok=True)
+            manual.touch(exist_ok=True)
+        else:
+            manual.unlink(missing_ok=True)
 
     def status(self, path, endpoint, *, trigger_type=None, notify=False):
         state = self.scan(path, endpoint)
@@ -212,8 +214,8 @@ class HealthMonitor:
         marker = self.pending_path(key)
         persisted = marker is not None and marker.is_file()
         manual = marker is not None and marker.with_suffix('.manual').is_file()
-        pending = count >= self.compaction_limit or persisted or manual or state.pending_recorded
-        state.pending_recorded = pending
+        state.pending_recorded |= count >= self.compaction_limit or persisted
+        pending = manual or state.pending_recorded
         if count >= self.compaction_limit and not persisted and marker is not None:
             try:
                 marker.parent.mkdir(parents=True, exist_ok=True)
@@ -239,9 +241,9 @@ class HealthMonitor:
         if state.count_incomplete:
             reasons.append(f'计数不完整，已确认至少 {count} 次')
         if pending:
-            reasons.insert(0, '本轮结束后交接')
+            reasons.insert(0, '建议当前回合结束后交接' if not manual else '已标记待交接')
             if manual:
-                reasons.insert(1, '用户已选择本轮结束后交接')
+                reasons.insert(1, '准备好时点击「交接」')
             if count >= self.compaction_limit:
                 reasons.insert(1, f'累计压缩已达 {self.compaction_limit} 次')
             if marker is not None and not persisted and not manual:
@@ -258,7 +260,7 @@ class HealthMonitor:
         if rounds:
             averages['cache_hit_pct'] = round(100 * sum(r['cached_input'] for r in rounds)
                                                / sum(r['total_input'] for r in rounds), 1)
-        return dict(state=lamp, context_state=water, handoff_pending=pending,
+        return dict(state=lamp, context_state=water, handoff_pending=pending, manual_pending=manual,
                     context_ratio=ratio if water != 'gray' else None, reasons=reasons, trigger_type=trigger,
                     byte_offset=state.byte_offset, compaction_count=count, count_incomplete=state.count_incomplete,
                     awaiting_post_compaction=state.awaiting_post_compaction,

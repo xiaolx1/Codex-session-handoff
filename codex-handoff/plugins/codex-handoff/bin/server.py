@@ -296,9 +296,14 @@ def source_status(arguments, meta, *, notify=False, threads=None, defer=False):
     if receipt:
         title = receipt['title']
     if defer:
-        MONITOR.defer_handoff(source['rollout_path'], 'codex')
+        MONITOR.defer_handoff(source['rollout_path'], 'codex', arguments.get('enabled', True))
     health = MONITOR.status(source['rollout_path'], 'codex', trigger_type=arguments.get('trigger_type'), notify=notify)
-    return {'current': source, 'threads': siblings, 'recent_threads': threads[:50], 'next_title': title, 'health': health}
+    data = {'current': source, 'threads': siblings, 'recent_threads': threads[:50], 'next_title': title, 'health': health}
+    if receipt:
+        target = receipt['target']
+        data['delivery'] = {'title': title, 'url': f'codex://threads/{target}' if target else '',
+                            'queued': bool(receipt.get('queued'))}
+    return data
 
 
 
@@ -643,6 +648,8 @@ def execute_locked(arguments, data):
     receipt = read_delivery_receipt(source)
     if receipt:
         return reuse_delivery(receipt)
+    if not arguments.get('handoff_markdown') and 'handoff_markdown' not in data:
+        data = preview(arguments, {}, data)
     title = (arguments.get('target_title') or data['next_title']).strip()
     if not title:
         raise ValueError('新会话标题不能为空')
@@ -724,8 +731,11 @@ def handle(name, arguments, meta):
         if name not in ('open_handoff_panel', 'handoff_status', 'handoff_defer', 'handoff_preview', 'handoff_execute'):
             raise ValueError('未知工具')
         lightweight = name in ('open_handoff_panel', 'handoff_status', 'handoff_defer')
+        if name in ('handoff_execute', 'handoff_defer') and not (
+                arguments.get('thread_id') or meta.get('threadId') or meta.get('thread_id')):
+            raise ValueError('请先选择要交接的源会话。')
         data = source_status(arguments, meta, notify=lightweight, defer=name == 'handoff_defer')
-        if not lightweight and (name == 'handoff_preview' or not arguments.get('handoff_markdown')):
+        if name == 'handoff_preview':
             data = preview(arguments, meta, data)
         if name == 'handoff_execute':
             data = execute(arguments, data)
@@ -738,7 +748,7 @@ def handle(name, arguments, meta):
 
 
 TOOLS = []
-for name, description in [('open_handoff_panel', '打开 Codex 会话交接面板'), ('handoff_status', '刷新会话健康状态'), ('handoff_defer', '标记本轮结束后交接'), ('handoff_preview', '生成六章节交接预览'), ('handoff_execute', '同项目创建新会话并入队交接文档')]:
+for name, description in [('open_handoff_panel', '打开 Codex 会话交接面板'), ('handoff_status', '刷新会话健康状态'), ('handoff_defer', '设置或取消待交接标记'), ('handoff_preview', '生成六章节交接预览'), ('handoff_execute', '同项目创建新会话并入队交接文档')]:
     properties = {'thread_id': {'type': 'string'}, 'max_turns': {'type': 'integer', 'minimum': 6, 'maximum': 10, 'default': 8}, 'custom_note': {'type': 'string'}}
     properties.update(trigger_type={'type': 'string'}, excluded_attempts={'type': 'string'}, target_title={'type': 'string'})
     metadata = {'ui': {'visibility': ['app'] if name in ('handoff_status', 'handoff_defer') else ['app', 'model']}}
@@ -747,6 +757,8 @@ for name, description in [('open_handoff_panel', '打开 Codex 会话交接面�
         metadata['openai/ui'] = {'entrypoints': [{'type': 'thread'}]}
     if name == 'handoff_execute':
         properties.update(target_title={'type': 'string'}, handoff_markdown={'type': 'string'})
+    if name == 'handoff_defer':
+        properties['enabled'] = {'type': 'boolean', 'default': True}
     TOOLS.append({'name': name, 'description': description, 'inputSchema': {'type': 'object', 'properties': properties, 'additionalProperties': False}, '_meta': metadata})
     if name not in ('handoff_execute', 'handoff_defer'):
         TOOLS[-1]['annotations'] = {'readOnlyHint': True, 'openWorldHint': False}

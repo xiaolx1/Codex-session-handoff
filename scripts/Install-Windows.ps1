@@ -12,7 +12,22 @@ $installedBinary = Join-Path $install $binary
 if (Test-Path -LiteralPath $installedBinary -PathType Leaf) {
     $running = Get-Process SessionHandoff-Overlay -ErrorAction SilentlyContinue |
         Where-Object { $_.Path -eq $installedBinary }
-    if ($running) { throw 'Exit the installed overlay from its right-click menu, then run Install.cmd again.' }
+    if ($running) {
+        $restart = $null
+        try { $restart = [Threading.EventWaitHandle]::OpenExisting('Local\SessionHandoffOverlay_Restart') }
+        catch [Threading.WaitHandleCannotBeOpenedException] {}
+        if (-not $restart) { throw 'Close the previous overlay from its right-click menu, then run Install.cmd again.' }
+        try {
+            Write-Host 'Waiting for the overlay to finish its current action...'
+            $restart.Set() | Out-Null
+            foreach ($process in $running) {
+                if (-not $process.WaitForExit(10000)) {
+                    $restart.Reset() | Out-Null
+                    throw 'A handoff is still in progress. Run Install.cmd again after it finishes.'
+                }
+            }
+        } finally { $restart.Dispose() }
+    }
 }
 New-Item -ItemType Directory -Path $install -Force | Out-Null
 if ($PSScriptRoot -ne $install) {
@@ -21,6 +36,19 @@ if ($PSScriptRoot -ne $install) {
     }
 }
 & (Join-Path $install 'scripts\install_codex.ps1')
+$programs = [Environment]::GetFolderPath([Environment+SpecialFolder]::Programs)
+if ($programs -and (Test-Path -LiteralPath $programs)) {
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $shortcut = $shell.CreateShortcut((Join-Path $programs 'Codex Session Handoff.lnk'))
+        $shortcut.TargetPath = Join-Path $install 'overlay\start_overlay.cmd'
+        $shortcut.WorkingDirectory = Join-Path $install 'overlay'
+        $shortcut.IconLocation = "$installedBinary,0"
+        $shortcut.Save()
+        Write-Host 'To start the overlay later, open Codex Session Handoff from the Start menu.'
+    } catch {
+        Write-Warning "Could not add a Start menu shortcut. To start again, run $install\overlay\start_overlay.cmd."
+    }
+}
 & (Join-Path $install 'overlay\start_overlay.ps1') -PythonPath $python
 Write-Host "Installed in $install"
-Write-Host 'To start the overlay later, run overlay\start_overlay.cmd from the installed folder.'

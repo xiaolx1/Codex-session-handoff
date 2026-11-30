@@ -75,7 +75,14 @@ class OverlayBridgeTests(unittest.TestCase):
         self.assertEqual(data['health']['state'], 'green')
         self.assertEqual(data['health']['current_input_tokens'], 160000)
         self.assertTrue(data['can_execute'])
-        self.assertEqual(self.cli('status', '--host', 'codex', '--title', 'ambiguous')['id'], 'sibling')
+        unknown = self.cli('status', '--host', 'codex', '--title', 'ambiguous')
+        self.assertEqual(unknown['resolution'], 'recent')
+        self.assertFalse(unknown['can_execute'])
+
+    def test_duplicate_and_partial_names_do_not_identify_source(self):
+        rows = [{'title': 'Same thread'}, {'title': 'Same thread'}]
+        self.assertIsNone(bridge.match_title('Same thread', rows, 'title'))
+        self.assertIsNone(bridge.match_title('Same', rows[:1], 'title'))
 
     def test_preview_modes(self):
         phase = self.cli('preview', '--host', 'codex', '--id', 'source', '--trigger-type', 'phase_close')
@@ -117,3 +124,5 @@ class OverlayBridgeTests(unittest.TestCase):
         self.assertTrue(marked['health']['handoff_pending'])
         self.assertEqual(self.cli('status', '--host', 'codex', '--id', 'source')['health']['state'], 'red')
         self.assertFalse(self.cli('status', '--host', 'codex', '--id', 'sibling')['health']['handoff_pending'])
+        self.cli('undefer', '--host', 'codex', '--id', 'source')
+        self.assertFalse(self.cli('status', '--host', 'codex', '--id', 'source')['health']['handoff_pending'])

@@ -22,7 +22,7 @@
 
 **方式二：一键脚本安装。** 在 [GitHub Release](https://github.com/xiaolx1/Codex-session-handoff/releases/latest) 下载 Windows x64 ZIP，完整解压，双击 `Install.cmd`，然后重启 Codex Desktop。
 
-下载版已包含编译好的浮窗，不需要 Git。下次可从 %LOCALAPPDATA%/CodexSessionHandoff/app/overlay 运行 start_overlay.cmd。升级前先从右键菜单退出正在运行的浮窗。
+下载版含编译好的浮窗，无需 Git。下次从 Windows 开始菜单打开 **Codex Session Handoff** 即可再次启动浮窗。想稍后处理时，右键选择「标记待交接」，再点一次可撤销。
 
 若你已克隆源码，也可以在仓库目录运行：
 

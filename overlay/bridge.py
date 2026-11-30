@@ -25,15 +25,11 @@ def match_title(hint, rows, key):
     if not hint or hint == 'codex':
         return None
     names = [(row, str(row.get(key) or '').strip().casefold()) for row in rows]
-    for condition in (lambda title: title == hint,
-                      lambda title: bool(title and (hint in title or title in hint))):
-        matches = [row for row, title in names if condition(title)]
-        if matches:
-            return matches[0] if len(matches) == 1 else None
-    return None
+    matches = [row for row, title in names if title == hint]
+    return matches[0] if len(matches) == 1 else None
 
 
-def status(host, title='', session_id=None, *, defer=False):
+def status(host, title='', session_id=None, *, defer=None):
     module = server(host)
     resolution = 'id' if session_id else 'recent'
     rows = module.list_threads()
@@ -45,17 +41,20 @@ def status(host, title='', session_id=None, *, defer=False):
         if not desktop:
             raise ValueError('未找到可交接的 Codex Desktop 会话')
         session_id = (match or desktop[0])['id']
-    data = module.source_status({'thread_id': session_id}, {}, notify=True, threads=rows, defer=defer)
+    data = module.source_status({'thread_id': session_id, 'enabled': defer}, {}, notify=True,
+                                threads=rows, defer=defer is not None)
     current = data['current']
     cwd = current['cwd']
     shown_title = current['display_title']
     return dict(ok=True, id=current['id'], title=shown_title,
-                cwd=cwd, next_title=data['next_title'], resolution=resolution, health=data['health'], can_execute=True)
+                cwd=cwd, next_title=data['next_title'], resolution=resolution, health=data['health'],
+                can_execute=resolution != 'recent', delivery=data.get('delivery'))
 
 
 def dispatch(args):
-    if args.command in ('status', 'defer'):
-        return status(args.host, getattr(args, 'title', None) or '', args.id, defer=args.command == 'defer')
+    if args.command in ('status', 'defer', 'undefer'):
+        pending = None if args.command == 'status' else args.command == 'defer'
+        return status(args.host, getattr(args, 'title', None) or '', args.id, defer=pending)
     module = server(args.host)
     options = {'thread_id': args.id,
                'max_turns': args.max_turns, 'custom_note': args.custom_note,
@@ -90,13 +89,13 @@ def parser():
     root = argparse.ArgumentParser()
     subcommands = root.add_subparsers(dest='command', required=True)
     subcommands.add_parser('serve-status')
-    for command in ('status', 'defer', 'preview', 'execute'):
+    for command in ('status', 'defer', 'undefer', 'preview', 'execute'):
         sub = subcommands.add_parser(command)
         sub.add_argument('--host', required=True, choices=('codex',))
         sub.add_argument('--id', required=command != 'status')
         if command == 'status':
             sub.add_argument('--title')
-        if command in ('status', 'defer'):
+        if command in ('status', 'defer', 'undefer'):
             continue
         sub.add_argument('--target-title')
         sub.add_argument('--trigger-type', choices=TRIGGERS)

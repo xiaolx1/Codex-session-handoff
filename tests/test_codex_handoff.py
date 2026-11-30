@@ -125,6 +125,14 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(codex.display_title({'id': 'id', 'title': 'first\nsecond'}), 'first')
         self.assertEqual(codex.display_title({'id': 'id'}), 'id')
 
+    def test_mutation_requires_a_source(self):
+        replies = self.mcp([('tools/call', {'name': name, 'arguments': {}})
+                            for name in ('handoff_execute', 'handoff_defer')])
+        for reply in replies:
+            self.assertTrue(reply['isError'])
+            self.assertIn('源会话', reply['structuredContent']['error'])
+        self.assertFalse(self.trace.exists())
+
     def test_mcp_roundtrip(self):
         original = self.db.read_bytes()
         replies = self.mcp([

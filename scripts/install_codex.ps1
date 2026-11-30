@@ -18,13 +18,13 @@ if (-not $codexExecutable) {
     $command = Get-Command codex -ErrorAction SilentlyContinue
     if ($command) { $codexExecutable = $command.Source }
 }
-if (-not $codexExecutable) { throw 'Could not locate codex CLI. Set CODEX_CLI_PATH.' }
+if (-not $codexExecutable) { throw 'Open Codex Desktop once, then run the installer again. If needed, set CODEX_CLI_PATH to codex.exe.' }
 
 $markets = & $codexExecutable plugin marketplace list
 if ($LASTEXITCODE -ne 0) { throw 'Failed to list Codex plugin marketplaces.' }
 if (($markets -join "`n") -notmatch ('(?<![\w-])' + [regex]::Escape($marketName) + '(?![\w-])')) {
     & $codexExecutable plugin marketplace add $marketplace
-    if ($LASTEXITCODE -ne 0) { throw 'Failed to register local marketplace codex-handoff-local.' }
+    if ($LASTEXITCODE -ne 0) { throw "Failed to register local marketplace $marketName." }
 }
 $pluginName = 'codex-handoff@' + $marketName
 & $codexExecutable plugin add $pluginName
