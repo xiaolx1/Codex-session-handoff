@@ -661,7 +661,7 @@ internal sealed class ConfirmCard : HandoffCard
         Dictionary<string, object> health = OverlayAppearance.Map(source, "health");
         string reading = OverlayAppearance.Tokens(OverlayAppearance.Number(health, "current_input_tokens"));
         string percentage = OverlayAppearance.ContextPercent(health);
-        PaintHeader(g, OverlayAppearance.Text(health, "state"), delivered ? "交接进度" : "确认交接", reading + " · " + percentage);
+        PaintHeader(g, health, delivered ? "交接进度" : "确认交接", reading + " · " + percentage);
         string origin = OverlayAppearance.Text(source, "title");
         string hint = OverlayAppearance.Text(source, "resolution") == "recent" ? "（最近活跃）" : "";
         OverlayAppearance.CardLabel(g, "源会话" + hint + " · " + origin, new RectangleF(34, 34, 294, 17),

@@ -223,9 +223,8 @@ internal static class OverlayAppearance
         }
     }
 
-    internal static void CardLamp(Graphics g, float x, float y, string state)
+    internal static void CardLamp(Graphics g, float x, float y, Color color)
     {
-        Color color = Lamp(state);
         using (Brush glow = new SolidBrush(Color.FromArgb(58, color))) g.FillEllipse(glow, x - 7, y - 7, 14, 14);
         using (Brush dot = new SolidBrush(color)) g.FillEllipse(dot, x - 4, y - 4, 8, 8);
     }
@@ -458,9 +457,9 @@ internal class HandoffCard : FloatingCard
                                   14 * CardScale, BackColor, OverlayAppearance.CardOutline);
     }
 
-    protected void PaintHeader(Graphics g, string state, string heading, string tag)
+    protected void PaintHeader(Graphics g, Dictionary<string, object> health, string heading, string tag)
     {
-        OverlayAppearance.CardLamp(g, 21, 24, state);
+        OverlayAppearance.CardLamp(g, 21, 24, OverlayAppearance.CompressionLamp(health));
         OverlayAppearance.CardLabel(g, heading, new RectangleF(34, 13, 176, 23), 14, OverlayAppearance.Ink, FontStyle.Bold);
         RectangleF badge = new RectangleF(221, 13, 107, 21);
         OverlayAppearance.CardBox(g, badge, 10, OverlayAppearance.CardTile, OverlayAppearance.CardOutline);
@@ -506,7 +505,7 @@ internal sealed class HoverCard : HandoffCard
         string state = OverlayAppearance.Text(health, "state");
         string heading = OverlayAppearance.Text(health, "manual_pending") == "True" ? "已标记待交接"
             : OverlayAppearance.StateTitle(state);
-        PaintHeader(g, state, heading, OverlayAppearance.CompressionTitle(health));
+        PaintHeader(g, health, heading, OverlayAppearance.CompressionTitle(health));
 
         string reason = OverlayAppearance.Text(snapshot, "message");
         object rawReasons;
