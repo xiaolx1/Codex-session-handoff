@@ -349,6 +349,14 @@ class CodexTests(unittest.TestCase):
         result = progress()
         self.assertTrue(result['ready'])
         self.assertTrue(result['project_confirmed'])
+        self.assertTrue(result['sidebar_confirmed'])
+        with patch.dict(os.environ, {'CODEX_HOME': str(self.directory)}), \
+             patch.object(codex, 'sidebar_confirmation', return_value=(False, '原项目测试')):
+            hidden = codex.handoff_progress('source')
+            self.assertFalse(hidden['ready'])
+            self.assertNotIn('url', hidden)
+            self.assertIn('原项目测试', hidden['message'])
+
         self.assertEqual(result['url'], 'codex://threads/new-thread')
         with patch.dict(os.environ, {'CODEX_HOME': str(self.directory)}):
             self.assertEqual(codex.latest_handoff_progress(), result)

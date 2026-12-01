@@ -57,7 +57,7 @@ def dispatch(args):
         return status(args.host, getattr(args, 'title', None) or '', args.id, defer=pending)
     module = server(args.host)
     if args.command == 'progress':
-        data = module.handoff_progress(args.id) if args.id else module.latest_handoff_progress()
+        data = module.handoff_progress(args.id, resume_archive=True) if args.id else module.latest_handoff_progress()
         return dict(ok=True, **(data or {}))
     options = {'thread_id': args.id,
                'max_turns': args.max_turns, 'custom_note': args.custom_note,

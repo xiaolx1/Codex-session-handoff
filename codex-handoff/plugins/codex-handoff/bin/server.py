@@ -406,6 +406,34 @@ def handoff_project_confirmed(source, target, cwd, project):
         return False
 
 
+def sidebar_confirmation(receipt):
+    """Return the observed state of a named project's sidebar entry for the Windows overlay."""
+    probe = os.environ.get('CODEX_HANDOFF_SIDEBAR_PROBE') if os.name == 'nt' else None
+    if not receipt['project'] or not (probe or receipt.get('require_sidebar')):
+        return True, None
+    db = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex') / 'state_5.sqlite'
+    with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)) as conn:
+        project = conn.execute('SELECT name FROM projects WHERE id = ?', (receipt['project'],)).fetchone()
+        if not project:
+            return False, None
+        title = conn.execute('SELECT name FROM threads WHERE id = ?', (receipt['target'],)).fetchone()
+        if not title or not title[0]:
+            return False, project[0]
+        if conn.execute('SELECT count(*) FROM projects WHERE name = ?', project).fetchone()[0] != 1:
+            return False, project[0]
+        if conn.execute('SELECT count(*) FROM threads WHERE project_id = ? AND name = ? AND archived = 0',
+                        (receipt['project'], title[0])).fetchone()[0] != 1:
+            return False, project[0]
+    if not probe:
+        return False, project[0]
+    try:
+        result = subprocess.run([probe, '--verify-project-sidebar', project[0], title[0]],
+                                timeout=3, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        return result.returncode == 0, project[0]
+    except (OSError, subprocess.SubprocessError):
+        return False, project[0]
+
+
 def delivered_to_thread(thread_id, project_id, markdown=None, *, digest=None, cwd=None, completed=False):
     expected = digest if digest is not None else delivery_digest(markdown)
     home = Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex')))
@@ -520,7 +548,7 @@ def read_delivery_receipt(source):
     raise RuntimeError('原会话的交接记录与当前工作区不一致。')
 
 
-def handoff_progress(source_id):
+def handoff_progress(source_id, *, resume_archive=False):
     home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
     db = home / 'state_5.sqlite'
     if not source_id or not db.is_file():
@@ -545,7 +573,13 @@ def handoff_progress(source_id):
         return {**data, 'message': '正在等待新会话接收交接文档…'}
     if not delivered_to_thread(target, receipt['project'], completed=True, **scope):
         return {**data, 'message': '新会话正在接手，等首轮结束后即可打开。'}
+    data['sidebar_confirmed'], project_name = sidebar_confirmation(receipt)
+    if not data['sidebar_confirmed']:
+        group = f'「{project_name}」' if project_name else '原项目'
+        return {**data, 'message': f'正在等新会话出现在侧栏。可展开{group}查看。'}
     if not row[1]:
+        if resume_archive and receipt.get('require_sidebar'):
+            archive_after_delivery(source_id, target, receipt['project'], receipt['cwd'], digest, wait=False)
         return {**data, 'message': '新会话已接手，正在等待原会话归档…'}
     return {**data, 'ready': True, 'url': f'codex://threads/{target}', 'message': '交接已完成，可以打开新会话。'}
 
@@ -627,7 +661,7 @@ def finish_queued_handoff(source, target, project, cwd, digest, archive):
     return delivered_to_thread(target, project, digest=digest, cwd=cwd)
 
 
-def archive_after_delivery(source, target, project, cwd, digest):
+def archive_after_delivery(source, target, project, cwd, digest, *, wait=True):
     if not source or not target or source.lower() == target.lower():
         return False
     receipt = read_delivery_receipt({'id': source, 'cwd': cwd})
@@ -635,8 +669,11 @@ def archive_after_delivery(source, target, project, cwd, digest):
         return False
     db = Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex'))) / 'state_5.sqlite'
     deadline = time.monotonic() + 300
-    while time.monotonic() < deadline:
-        time.sleep(2)
+    first_check = True
+    while first_check or (wait and time.monotonic() < deadline):
+        first_check = False
+        if wait:
+            time.sleep(2)
         if not db.is_file():
             return False
         try:
@@ -648,7 +685,8 @@ def archive_after_delivery(source, target, project, cwd, digest):
                 return True
             if (not handoff_project_confirmed(source, target, cwd, project)
                     or not delivered_to_thread(target, project, digest=digest, cwd=cwd, completed=True)
-                    or source_turn_running(row[0])):
+                    or source_turn_running(row[0])
+                    or (receipt and not sidebar_confirmation(receipt)[0])):
                 continue
             server = AppServer(locate_codex())
             try:
@@ -770,6 +808,8 @@ def execute_locked(arguments, data):
             start_params['projectId'] = project_id
         receipt = dict(source=source['id'], target=None, project=project_id, cwd=source['cwd'], title=title,
                        queued=False, task_id=task_id)
+        if project_id and os.environ.get('CODEX_HANDOFF_SIDEBAR_PROBE'):
+            receipt['require_sidebar'] = True
         save_delivery_receipt(receipt)
         started = server.send('thread/start', start_params)
         thread = started.get('thread') or {}

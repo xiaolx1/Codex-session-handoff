@@ -33,6 +33,34 @@ internal sealed class HostSignal
         return new HostSignal { Window = window, Kind = "codex", Title = name, Client = client };
     }
 
+    internal static bool ProjectShowsChat(string project, string title)
+    {
+        bool seen = false;
+        Native.EnumWindows(delegate(IntPtr window, IntPtr unused)
+        {
+            try
+            {
+                if (!Native.IsWindowVisible(window)) return true;
+                HostSignal host = FromWindow(window);
+                if (host == null || host.Kind != "codex") return true;
+                AutomationElement root = AutomationElement.FromHandle(window);
+                Condition listName = new OrCondition(
+                    new PropertyCondition(AutomationElement.NameProperty, project + " 中的聊天"),
+                    new PropertyCondition(AutomationElement.NameProperty, "Chats in " + project));
+                var lists = root.FindAll(TreeScope.Descendants, new AndCondition(listName,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.List)));
+                if (lists.Count != 1) return true;
+                var matches = lists[0].FindAll(TreeScope.Descendants, new AndCondition(
+                    new PropertyCondition(AutomationElement.NameProperty, title),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button)));
+                seen = matches.Count == 1;
+            }
+            catch (Exception) { }
+            return !seen;
+        }, IntPtr.Zero);
+        return seen;
+    }
+
     internal void ReadChatTitle(AutomationElement root)
     {
         AutomationElement toolbar = root.FindFirst(TreeScope.Descendants, new AndCondition(

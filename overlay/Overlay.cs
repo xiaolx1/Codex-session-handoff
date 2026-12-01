@@ -68,6 +68,9 @@ internal sealed class Overlay : FloatingCard
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args.Length == 3 && args[0] == "--verify-project-sidebar")
+            return HostSignal.ProjectShowsChat(args[1], args[2]) ? 0 : 1;
+
         bool created;
         using (Mutex single = new Mutex(true, @"Local\SessionHandoffOverlay_SingleInstance", out created))
         {
@@ -467,6 +470,7 @@ internal sealed class Bridge : IDisposable
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true,
             RedirectStandardError = true, RedirectStandardInput = input, StandardOutputEncoding = Encoding.UTF8
         };
+        info.EnvironmentVariables["CODEX_HANDOFF_SIDEBAR_PROBE"] = Application.ExecutablePath;
         Process process = Process.Start(info);
         process.ErrorDataReceived += delegate { }; // Drain diagnostics without logging private chat data.
         process.BeginErrorReadLine();
