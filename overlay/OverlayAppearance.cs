@@ -53,18 +53,23 @@ internal static class OverlayAppearance
 
     internal static Color CompressionLamp(Dictionary<string, object> health)
     {
+        return Lamp(CompressionState(health));
+    }
+
+    internal static string CompressionState(Dictionary<string, object> health)
+    {
         int count;
         if (!int.TryParse(Text(health, "compaction_count"), NumberStyles.Integer, CultureInfo.InvariantCulture, out count))
-            return Lamp("gray");
+            return "gray";
         switch (Math.Min(count, 5))
         {
             case 0:
             case 1:
-            case 2: return Lamp("green");
-            case 3: return Lamp("yellow");
-            case 4: return Lamp("orange");
-            case 5: return Lamp("red");
-            default: return Lamp("gray");
+            case 2: return "green";
+            case 3: return "yellow";
+            case 4: return "orange";
+            case 5: return "red";
+            default: return "gray";
         }
     }
 
@@ -81,7 +86,7 @@ internal static class OverlayAppearance
         {
             case "green": return "继续工作";
             case "yellow": return "上下文偏高";
-            case "orange": return "准备收尾";
+            case "orange": return "建议压缩";
             case "red": return "建议交接";
             case "gray": return "等待上下文读数";
             default: return "正在读取会话";
@@ -502,12 +507,13 @@ internal sealed class HoverCard : HandoffCard
         g.ScaleTransform(CardScale, CardScale);
         Dictionary<string, object> health = OverlayAppearance.Map(snapshot, "health");
         Dictionary<string, object> cache = OverlayAppearance.Map(health, "cache_averages");
-        string state = OverlayAppearance.Text(health, "state");
-        string heading = OverlayAppearance.Text(health, "manual_pending") == "True" ? "已标记待交接"
+        string state = OverlayAppearance.CompressionState(health);
+        string heading = state != "orange" && OverlayAppearance.Text(health, "manual_pending") == "True" ? "已标记待交接"
             : OverlayAppearance.StateTitle(state);
         PaintHeader(g, health, heading, OverlayAppearance.CompressionTitle(health));
 
         string reason = OverlayAppearance.Text(snapshot, "message");
+        if (reason.Length == 0 && state == "orange") reason = "当前步骤收尾后，可考虑压缩";
         object rawReasons;
         if (reason.Length == 0 && health != null && health.TryGetValue("reasons", out rawReasons))
         {
