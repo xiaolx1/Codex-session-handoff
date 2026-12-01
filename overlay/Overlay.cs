@@ -17,8 +17,9 @@ internal sealed class Overlay : FloatingCard
     private readonly EventWaitHandle restartRequest;
     private readonly ContextMenuStrip menu;
     private readonly CapsuleActionButton action;
+    private readonly ToolTip notices = new ToolTip();
     private Dock dock;
-    private DateTime anchorAt, nextProbe, nextStatus, confirmOpenedAt, hoverAt;
+    private DateTime anchorAt, nextProbe, nextStatus, confirmOpenedAt, hoverAt, nextLampPaint;
     private bool probing, fetching, hovering, checkingSource, changingMarker;
     private IntPtr hostWindow;
     private Dictionary<string, object> snapshot;
@@ -39,13 +40,36 @@ internal sealed class Overlay : FloatingCard
         menu.Items.Add("提前止损交接", null, delegate { OpenConfirm("early_stop", false); });
         menu.Items.Add("预览 6 章节", null, delegate { OpenConfirm("regular", true); });
         ToolStripItem last = menu.Items.Add("查看上次交接", null, delegate { OpenLastHandoff(); });
+        ToolStripItem autostart = menu.Items.Add("开机自启", null, async delegate
+        {
+            ToolStripMenuItem item = (ToolStripMenuItem)menu.Items["autostart"];
+            item.Enabled = false;
+            try { item.Checked = await Task.Run(delegate { return RunAutostart(""); }); }
+            catch (Exception) { if (!IsDisposed && Visible) notices.Show("无法更改开机自启", this, 3000); }
+            finally { if (!IsDisposed) item.Enabled = true; }
+        });
+        autostart.Name = "autostart";
         ToolStripItem exit = menu.Items.Add("退出浮窗", null, delegate { Application.ExitThread(); });
-        menu.Opening += delegate
+        menu.Opening += async delegate
         {
             mark.Text = ManualPending ? "取消待交接" : "标记待交接";
             for (int index = 1; index <= 4; index++)
                 menu.Items[index].Visible = CanExecute && OverlayAppearance.Map(snapshot, "delivery") == null;
             exit.Enabled = confirm == null || !confirm.Creating;
+            var item = (ToolStripMenuItem)autostart;
+            item.Enabled = false;
+            try
+            {
+                bool enabled = await Task.Run(delegate { return RunAutostart("-Status"); });
+                if (!IsDisposed)
+                {
+                    item.Checked = enabled;
+                    item.ToolTipText = "";
+                    item.Enabled = true;
+                }
+            }
+            catch (Exception) { if (!IsDisposed) item.ToolTipText = "无法读取开机自启状态"; }
+            if (IsDisposed) return;
             last.Visible = lastHandoff != null && dock != null;
         };
         action = new CapsuleActionButton();
@@ -145,11 +169,16 @@ internal sealed class Overlay : FloatingCard
         if (hover != null && !OverHoverArea(Cursor.Position)) HideHover(true);
         if (hover == null && Visible && Bounds.Contains(Cursor.Position)) EnterCapsule(this, EventArgs.Empty);
         if (hovering && !Bounds.Contains(Cursor.Position) && hover == null) HideHover();
+        if (Visible && DateTime.UtcNow >= nextLampPaint &&
+            OverlayAppearance.PulseLamp(OverlayAppearance.CompressionState(OverlayAppearance.Map(snapshot, "health"))))
+        {
+            nextLampPaint = DateTime.UtcNow.AddMilliseconds(175);
+            Invalidate();
+        }
         if (!probing && DateTime.UtcNow >= nextProbe)
         {
             nextProbe = DateTime.UtcNow.AddMilliseconds(550);
             probing = true;
-            IntPtr self = Handle;
             Dock candidate = null;
             try
             {
@@ -158,7 +187,7 @@ internal sealed class Overlay : FloatingCard
                     try
                     {
                         HostSignal host = HostSignal.FromWindow(foreground);
-                        Dock found = host == null ? null : global::Dock.Probe(host, self);
+                        Dock found = host == null ? null : global::Dock.Probe(host);
                         WriteDiag(host, found, null);
                         return found;
                     }
@@ -171,10 +200,8 @@ internal sealed class Overlay : FloatingCard
             {
                 if (dock == null || dock.Host.Title != candidate.Host.Title)
                 {
-                    snapshot = null;
+                    UpdateStatus(null);
                     nextStatus = DateTime.MinValue;
-                    Invalidate();
-                    if (hover != null) hover.UpdateSnapshot(null);
                     if (confirm != null && !confirm.Creating) confirm.Close();
                 }
                 dock = candidate;
@@ -185,8 +212,9 @@ internal sealed class Overlay : FloatingCard
                     OverlayAppearance.Shape(this, Height);
                     action.Place(OverlayAppearance.ActionBounds(ClientSize, dock.Scale), dock.Scale);
                     HideHover();
+                    Invalidate();
                 }
-                if (!Visible) Show();
+                if (!Visible) { Show(); Invalidate(); }
             }
         }
         if (dock != null && !fetching && DateTime.UtcNow >= nextStatus) RefreshStatus();
@@ -245,11 +273,14 @@ internal sealed class Overlay : FloatingCard
         finally { changingMarker = false; }
         if (!IsDisposed && dock != null && dock.Host.Window == source.Window && dock.Host.Title == source.Title)
         {
-            if (OverlayAppearance.Text(result, "ok") == "True") snapshot = result;
-            else if (snapshot != null) snapshot["message"] = OverlayAppearance.Text(result, "message");
+            if (OverlayAppearance.Text(result, "ok") == "True") UpdateStatus(result);
+            else if (snapshot != null)
+            {
+                var updated = new Dictionary<string, object>(snapshot);
+                updated["message"] = OverlayAppearance.Text(result, "message");
+                UpdateStatus(updated);
+            }
             nextStatus = DateTime.MinValue;
-            if (hover != null) hover.UpdateSnapshot(snapshot);
-            Invalidate();
         }
     }
 
@@ -258,44 +289,64 @@ internal sealed class Overlay : FloatingCard
         fetching = true;
         nextStatus = DateTime.UtcNow.AddSeconds(5);
         HostSignal source = dock.Host;
+        var previous = snapshot;
         try
         {
             Dictionary<string, object> result = await Task.Run(delegate { return bridge.Status(source); });
             if (dock == null || dock.Host.Window != source.Window || dock.Host.Title != source.Title || IsDisposed) return;
             if (OverlayAppearance.Text(result, "can_execute") != "True" && OverlayAppearance.Text(result, "ok") == "True")
                 result = new Dictionary<string, object> { { "message", "无法确认当前会话，请从插件面板选择" } };
-            string before = CapsuleReading;
-            if (new JavaScriptSerializer().Serialize(snapshot) == new JavaScriptSerializer().Serialize(result)) return;
-            snapshot = result;
-            if (hover != null) hover.UpdateSnapshot(snapshot);
-            if (before != CapsuleReading) Invalidate();
+            if (ReferenceEquals(previous, snapshot)) UpdateStatus(result);
         }
         catch (Exception)
         {
             if (dock != null && dock.Host.Window == source.Window && dock.Host.Title == source.Title)
             {
-                snapshot = new Dictionary<string, object> { { "message", "无法读取会话状态，右键可刷新" } };
-                if (hover != null) hover.UpdateSnapshot(snapshot);
-                Invalidate();
+                if (ReferenceEquals(previous, snapshot))
+                    UpdateStatus(new Dictionary<string, object> { { "message", "无法读取会话状态，右键可刷新" } });
             }
         }
         finally { fetching = false; }
+    }
+
+    private static bool RunAutostart(string option)
+    {
+        string script = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "toggle_autostart.ps1");
+        string arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + Bridge.Quote(script);
+        if (option.Length != 0) arguments += " " + option;
+        using (Process process = Process.Start(new ProcessStartInfo("powershell.exe", arguments)
+        {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true
+        }))
+        {
+            if (!process.WaitForExit(5000)) { process.Kill(); throw new IOException("Autostart timed out"); }
+            string result = process.StandardOutput.ReadToEnd().Trim();
+            if (process.ExitCode != 0 || (result != "ENABLED" && result != "DISABLED"))
+                throw new IOException("Autostart command failed");
+            return result == "ENABLED";
+        }
+    }
+
+    private void UpdateStatus(Dictionary<string, object> result)
+    {
+        var previous = OverlayAppearance.Map(snapshot, "health");
+        var current = OverlayAppearance.Map(result, "health");
+        bool changed = OverlayAppearance.CompressionState(previous) != OverlayAppearance.CompressionState(current)
+            || OverlayAppearance.ContextPercent(previous) != OverlayAppearance.ContextPercent(current)
+            || OverlayAppearance.CompressionTitle(previous) != OverlayAppearance.CompressionTitle(current);
+        if (hover != null)
+        {
+            var serializer = new JavaScriptSerializer();
+            if (serializer.Serialize(snapshot) != serializer.Serialize(result)) hover.UpdateSnapshot(result);
+        }
+        snapshot = result;
+        if (changed) Invalidate();
     }
 
     protected override void OnPaint(PaintEventArgs args)
     {
         if (dock != null) OverlayAppearance.PaintCapsule(args.Graphics, ClientSize, dock,
             OverlayAppearance.Map(snapshot, "health"), hovering);
-    }
-
-    private string CapsuleReading
-    {
-        get
-        {
-            Dictionary<string, object> health = OverlayAppearance.Map(snapshot, "health");
-            return OverlayAppearance.ContextPercent(health) + "/" + OverlayAppearance.CompressionTitle(health) +
-                "/" + OverlayAppearance.CompressionLamp(health).ToArgb();
-        }
     }
 
     private void EnterCapsule(object sender, EventArgs args)
@@ -432,6 +483,7 @@ internal sealed class Overlay : FloatingCard
             timer.Dispose();
             restartRequest.Dispose();
             menu.Dispose();
+            notices.Dispose();
             HideHover();
             if (confirm != null) confirm.Dispose();
         }

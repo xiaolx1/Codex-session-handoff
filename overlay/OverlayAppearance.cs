@@ -58,6 +58,10 @@ internal static class OverlayAppearance
 
     internal static string CompressionState(Dictionary<string, object> health)
     {
+        if (Text(health, "handoff_pending") == "True") return "red";
+        string state = Text(health, "compression_state");
+        if (state == "green" || state == "yellow" || state == "orange" || state == "red" || state == "gray")
+            return state;
         int count;
         if (!int.TryParse(Text(health, "compaction_count"), NumberStyles.Integer, CultureInfo.InvariantCulture, out count))
             return "gray";
@@ -71,6 +75,11 @@ internal static class OverlayAppearance
             case 5: return "red";
             default: return "gray";
         }
+    }
+
+    internal static bool PulseLamp(string state)
+    {
+        return (state == "orange" || state == "red") && SystemInformation.IsMenuAnimationEnabled;
     }
 
     internal static string CompressionTitle(Dictionary<string, object> health)
@@ -156,7 +165,8 @@ internal static class OverlayAppearance
     {
         g.SmoothingMode = SmoothingMode.AntiAlias;
         float scale = dock.Scale;
-        Color lamp = CompressionLamp(health);
+        string state = CompressionState(health);
+        Color lamp = Lamp(state);
         using (GraphicsPath path = Rounded(new RectangleF(.5f, .5f, size.Width - 1, size.Height - 1), size.Height - 1))
         using (Brush fill = new SolidBrush(hover ? CardTile : CardSurface))
         using (Pen edge = new Pen(CardOutline))
@@ -170,7 +180,8 @@ internal static class OverlayAppearance
         Rectangle action = ActionBounds(size, scale);
         float statusX = (size.Width - action.Right) / scale;
         float lampX = statusX + (dock.Compact ? 7 : 9);
-        const int alpha = 55;
+        int alpha = PulseLamp(state)
+            ? 36 + (int)(24 * (1 + Math.Sin(Environment.TickCount / 450.0))) : 48;
         using (Brush halo = new SolidBrush(Color.FromArgb(alpha, lamp)))
         using (Brush dot = new SolidBrush(lamp))
         {
@@ -508,11 +519,11 @@ internal sealed class HoverCard : HandoffCard
         Dictionary<string, object> health = OverlayAppearance.Map(snapshot, "health");
         Dictionary<string, object> cache = OverlayAppearance.Map(health, "cache_averages");
         string state = OverlayAppearance.CompressionState(health);
-        string heading = state != "orange" && OverlayAppearance.Text(health, "manual_pending") == "True" ? "已标记待交接"
-            : OverlayAppearance.StateTitle(state);
+        string heading = OverlayAppearance.StateTitle(state);
         PaintHeader(g, health, heading, OverlayAppearance.CompressionTitle(health));
 
         string reason = OverlayAppearance.Text(snapshot, "message");
+        if (reason.Length == 0 && state == "red") reason = "本轮结束后交接";
         if (reason.Length == 0 && state == "orange") reason = "当前步骤收尾后，可考虑压缩";
         object rawReasons;
         if (reason.Length == 0 && health != null && health.TryGetValue("reasons", out rawReasons))

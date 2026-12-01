@@ -17,7 +17,7 @@ def main():
                     str(ROOT / 'overlay/build.ps1')], cwd=ROOT, check=True)
     selected = ['codex-handoff', 'shared', 'scripts/install_codex.ps1', 'scripts/Install-Windows.cmd',
                 'scripts/Install-Windows.ps1', 'overlay/bridge.py', 'overlay/start_overlay.ps1',
-                'overlay/start_overlay.cmd', 'README.md', 'README.en.md', 'docs/overlay-in-composer.png', 'LICENSE']
+                'overlay/start_overlay.cmd', 'overlay/toggle_autostart.ps1', 'README.md', 'README.en.md', 'docs/overlay-in-composer.png', 'LICENSE']
     archive = subprocess.check_output(['git', 'archive', '--format=zip', 'HEAD', '--', *selected], cwd=ROOT)
     marketplace = 'codex-handoff/.agents/plugins/marketplace.json'
     args.output.parent.mkdir(parents=True, exist_ok=True)

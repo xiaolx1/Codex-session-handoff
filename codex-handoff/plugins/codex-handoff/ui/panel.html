@@ -135,9 +135,10 @@ function info(data) {
 const number = new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 1});
 const k = value => value == null ? '—' : number.format(value / 1000) + 'K';
 function paint(health = latest.health || {}) {
-    const titles = {gray:'等待上下文读数',green:'继续工作',yellow:'上下文偏高',
-        orange:'准备收尾',red:health.manual_pending ? '已标记待交接' : '建议交接'};
-    const lamp = Object.hasOwn(titles, health.state) ? health.state : 'gray';
+    const titles = {gray:'等待有效上下文读数',green:'继续工作',yellow:'上下文偏高',
+        orange:'建议压缩',red:'建议交接'};
+    const state = health.compression_state ?? health.state;
+    const lamp = Object.hasOwn(titles, state) ? state : 'gray';
     if ($('lamp').dataset.state !== lamp) $('lamp').dataset.state = lamp;
     const meterLevel = health.context_state || lamp;
     if ($('water').parentElement.dataset.level !== meterLevel) $('water').parentElement.dataset.level = meterLevel;
@@ -168,7 +169,7 @@ function paint(health = latest.health || {}) {
         dismissedNotice = '';
     }
     if (dismissedNotice !== noticeKey && ((lamp === 'yellow' && health.yellow_once_active) || (lamp === 'orange' && health.orange_once_active))) {
-        setText('noticeText', lamp === 'orange' ? '当前步骤结束时确认进度已记录' : '上下文偏高，可继续当前工作');
+        setText('noticeText', lamp === 'orange' ? '当前步骤收尾后，可考虑压缩' : '上下文偏高，可继续当前工作');
         $('notice').hidden = false;
     }
 }

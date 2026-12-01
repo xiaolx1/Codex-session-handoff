@@ -1,6 +1,6 @@
 {
   "name": "codex-handoff",
-  "version": "1.3.3",
+  "version": "1.3.2",
   "description": "同项目创建版本化会话并自动投递六章节交接文档",
   "mcpServers": "./.mcp.json",
   "skills": "./skills/",

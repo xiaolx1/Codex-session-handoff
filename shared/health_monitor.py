@@ -249,6 +249,8 @@ class HealthMonitor:
             if marker is not None and not persisted and not manual:
                 reasons.append('待交接状态未能保存到本机')
         lamp = 'red' if pending else water
+        compression_state = ('red' if pending or count >= 5 else 'orange' if count == 4
+                             else 'yellow' if count == 3 else 'green')
         trigger = trigger_type if trigger_type in ('phase_close', 'early_stop') else 'compaction_count' if count >= self.compaction_limit else 'regular'
         active = water in ('yellow', 'orange') and water not in state.notified
         notified = water in state.notified
@@ -261,6 +263,7 @@ class HealthMonitor:
             averages['cache_hit_pct'] = round(100 * sum(r['cached_input'] for r in rounds)
                                                / sum(r['total_input'] for r in rounds), 1)
         return dict(state=lamp, context_state=water, handoff_pending=pending, manual_pending=manual,
+                    compression_state=compression_state,
                     context_ratio=ratio if water != 'gray' else None, reasons=reasons, trigger_type=trigger,
                     byte_offset=state.byte_offset, compaction_count=count, count_incomplete=state.count_incomplete,
                     awaiting_post_compaction=state.awaiting_post_compaction,

@@ -120,9 +120,24 @@ class OverlayBridgeTests(unittest.TestCase):
 
 
     def test_defer_keeps_same_source_red_in_next_process(self):
-        marked = self.cli('defer', '--host', 'codex', '--id', 'source')
-        self.assertTrue(marked['health']['handoff_pending'])
-        self.assertEqual(self.cli('status', '--host', 'codex', '--id', 'source')['health']['state'], 'red')
+        for count in range(3):
+            with self.subTest(count=count):
+                rollout = self.root / f'low-{count}.jsonl'
+                usage = {'type': 'event_msg', 'payload': {'type': 'token_count',
+                    'info': {'model_context_window': 475000, 'last_token_usage': {'input_tokens': 60000}}}}
+                self.write_rows(rollout, usage)
+                for _ in range(count):
+                    usage['payload']['info']['last_token_usage']['input_tokens'] += 1000
+                    self.write_rows(rollout, {'type': 'event_msg', 'payload': {'type': 'context_compacted'}}, usage)
+                with closing(sqlite3.connect(self.db)) as db, db:
+                    db.execute("UPDATE threads SET rollout_path = ? WHERE id = 'source'", (str(rollout),))
+                original = self.cli('status', '--host', 'codex', '--id', 'source')['health']
+                self.assertEqual(original['compression_state'], 'green')
+                for command in ('defer', 'status'):
+                    health = self.cli(command, '--host', 'codex', '--id', 'source')['health']
+                    self.assertTrue(health['handoff_pending'])
+                    self.assertEqual(health['compaction_count'], count)
+                    self.assertEqual(health['compression_state'], 'red')
         self.assertFalse(self.cli('status', '--host', 'codex', '--id', 'sibling')['health']['handoff_pending'])
         self.cli('undefer', '--host', 'codex', '--id', 'source')
         self.assertFalse(self.cli('status', '--host', 'codex', '--id', 'source')['health']['handoff_pending'])

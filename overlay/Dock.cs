@@ -12,7 +12,7 @@ internal sealed class Dock
     public bool Compact;
     public float Scale;
 
-    internal static Dock Probe(HostSignal host, IntPtr ownWindow)
+    internal static Dock Probe(HostSignal host)
     {
         AutomationElement root = AutomationElement.FromHandle(host.Window);
         host.ReadChatTitle(root);
@@ -32,10 +32,14 @@ internal sealed class Dock
         if (anchor.IsEmpty || editor.IsEmpty || anchor.Top < editor.Top - 15 * scale ||
             anchor.Top > editor.Bottom + 130 * scale) return null;
         List<Rectangle> obstacles = new List<Rectangle>();
+        uint ownPid;
+        using (var process = System.Diagnostics.Process.GetCurrentProcess()) ownPid = (uint)process.Id;
         Native.EnumWindows(delegate(IntPtr window, IntPtr unused)
         {
             Native.Rect bounds;
-            if (window != ownWindow && window != host.Window && Native.IsWindowVisible(window) &&
+            uint windowPid;
+            Native.GetWindowThreadProcessId(window, out windowPid);
+            if (windowPid != ownPid && window != host.Window && Native.IsWindowVisible(window) &&
                 (Native.GetWindowLong(window, -20) & 8) != 0 && Native.GetWindowRect(window, out bounds))
             {
                 Rectangle other = Rectangle.FromLTRB(bounds.Left, bounds.Top, bounds.Right, bounds.Bottom);

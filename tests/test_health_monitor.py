@@ -34,6 +34,32 @@ class HealthMonitorTests(unittest.TestCase):
     def status(self, **kwargs):
         return self.monitor.status(self.path, 'codex', notify=True, **kwargs)
 
+    def test_compression_state_ladder_is_independent_of_window_usage(self):
+        self.append(codex(420000))
+        for count, expected in enumerate(('green', 'green', 'green', 'yellow', 'orange', 'red', 'red')):
+            if count:
+                self.append(*MARKERS, codex(420000 + count))
+            with self.subTest(count=count):
+                data = self.status()
+                self.assertEqual(data['compaction_count'], count)
+                self.assertEqual(data['context_state'], 'orange')
+                self.assertEqual(data['compression_state'], expected)
+
+    def test_manual_pending_overrides_green_at_each_low_count_after_restart(self):
+        for count in range(3):
+            with self.subTest(count=count):
+                self.path = self.state_dir.parent / f'low-{count}.jsonl'
+                self.append(codex(40000))
+                for index in range(count):
+                    self.append(*MARKERS, codex(41000 + index))
+                self.assertEqual(self.status()['compression_state'], 'green')
+                self.monitor.defer_handoff(self.path, 'codex')
+                for monitor in (self.monitor, HealthMonitor(state_dir=self.state_dir)):
+                    data = monitor.status(self.path, 'codex')
+                    self.assertTrue(data['handoff_pending'])
+                    self.assertEqual(data['compaction_count'], count)
+                    self.assertEqual(data['compression_state'], 'red')
+
     def test_yellow_once_and_rearm_after_compaction(self):
         self.append(codex(295000))
         self.assertTrue(self.status()['yellow_once_active'])
