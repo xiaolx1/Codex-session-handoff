@@ -330,8 +330,7 @@ def preview(arguments, meta, data=None):
             'task_id': task_id, 'handoff_path': str(handoff_path), 'handoff_exists': handoff_path.is_file()}
 
 
-def desktop_project_id(source):
-    """Translate desktop sidebar assignments into native app-server project IDs."""
+def desktop_project_settings():
     home = Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex'))).resolve()
     keys = ('thread-project-assignments', 'app-server-project-id-by-legacy-project-id-by-host',
             'projectless-thread-ids')
@@ -348,14 +347,24 @@ def desktop_project_id(source):
         except FileNotFoundError:
             pass
 
+    return settings
+
+
+def desktop_project_id(source, settings=None):
+    # Translate desktop sidebar assignments into native app-server project IDs.
+    if settings is None:
+        settings = desktop_project_settings()
+    home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex').resolve()
     thread_id = source['id']
     if thread_id in (settings.get('projectless-thread-ids') or ()):
         return None
-    membership = (settings.get(keys[0]) or {}).get(thread_id)
-    if not membership or membership.get('projectKind') != 'local':
+    membership = (settings.get('thread-project-assignments') or {}).get(thread_id)
+    if not membership:
         return source.get('project_id')
+    if membership.get('projectKind') != 'local':
+        raise ValueError('无法确认此会话在本机项目中的归属。')
     legacy_id = membership.get('projectId')
-    by_host = settings.get(keys[1]) or {}
+    by_host = settings.get('app-server-project-id-by-legacy-project-id-by-host') or {}
     mapping = next((projects for host, projects in by_host.items()
                     if host.startswith('local:') and path_key(host[6:]) == path_key(str(home))), {})
     native_id = mapping.get(legacy_id)
@@ -369,6 +378,32 @@ def desktop_project_id(source):
                 return legacy_id
     raise ValueError('无法确认源会话的项目 ID，请核对侧栏项目归属后再交接')
 
+
+
+def handoff_project_confirmed(source, target, cwd, project):
+    home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
+    db = home / 'state_5.sqlite'
+    with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = {row['id']: dict(row) for row in conn.execute(
+            'SELECT id, cwd, project_id, archived FROM threads WHERE id IN (?, ?)', (source, target))}
+    original, destination = rows.get(source), rows.get(target)
+    if not original or not destination or destination['archived'] or destination['project_id'] != project:
+        return False
+    if any(path_key(normalize_path(row['cwd'])) != path_key(cwd) for row in (original, destination)):
+        return False
+    settings = desktop_project_settings()
+    assignments = settings.get('thread-project-assignments') or {}
+    source_assignment, target_assignment = assignments.get(source), assignments.get(target)
+    if source_assignment and target_assignment and (
+            source_assignment.get('projectId') != target_assignment.get('projectId')
+            or source_assignment.get('projectKind') != target_assignment.get('projectKind')):
+        return False
+    try:
+        return (desktop_project_id(original, settings) == project
+                and desktop_project_id(destination, settings) == project)
+    except ValueError:
+        return False
 
 
 def delivered_to_thread(thread_id, project_id, markdown=None, *, digest=None, cwd=None, completed=False):
@@ -502,6 +537,9 @@ def handoff_progress(source_id):
     target, digest = receipt['target'], receipt.get('digest')
     if not target or not digest:
         return {**data, 'message': '正在核对新会话和投递记录。'}
+    data['project_confirmed'] = handoff_project_confirmed(source_id, target, receipt['cwd'], receipt['project'])
+    if not data['project_confirmed']:
+        return {**data, 'message': '等待确认新会话归到原项目，原会话暂时保留。'}
     scope = {'digest': digest, 'cwd': receipt['cwd']}
     if not delivered_to_thread(target, receipt['project'], **scope):
         return {**data, 'message': '正在等待新会话接收交接文档…'}
@@ -608,7 +646,9 @@ def archive_after_delivery(source, target, project, cwd, digest):
                 return False
             if row[1]:
                 return True
-            if not delivered_to_thread(target, project, digest=digest, cwd=cwd, completed=True) or source_turn_running(row[0]):
+            if (not handoff_project_confirmed(source, target, cwd, project)
+                    or not delivered_to_thread(target, project, digest=digest, cwd=cwd, completed=True)
+                    or source_turn_running(row[0])):
                 continue
             server = AppServer(locate_codex())
             try:

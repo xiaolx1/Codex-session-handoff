@@ -330,9 +330,25 @@ class CodexTests(unittest.TestCase):
         write_target(user, {'type': 'task_complete'})
         self.assertIn('等待原会话归档', progress()['message'])
         with closing(sqlite3.connect(self.db)) as connection, connection:
+            connection.execute("UPDATE threads SET project_id='other' WHERE id='new-thread'")
+        pending = progress()
+        self.assertFalse(pending['project_confirmed'])
+        self.assertNotIn('url', pending)
+        self.assertIn('原项目', pending['message'])
+        with closing(sqlite3.connect(self.db)) as connection, connection:
+            connection.execute("UPDATE threads SET project_id='project' WHERE id='new-thread'")
+        with patch.dict(os.environ, {'CODEX_HOME': str(self.directory)}):
+            for settings in (
+                {'projectless-thread-ids': ['new-thread']},
+                {'thread-project-assignments': {'new-thread': {'projectKind': 'local', 'projectId': 'different'}}},
+            ):
+                with self.subTest(settings=settings), patch.object(codex, 'desktop_project_settings', return_value=settings):
+                    self.assertFalse(codex.handoff_project_confirmed('source', 'new-thread', r'C:\Project', 'project'))
+        with closing(sqlite3.connect(self.db)) as connection, connection:
             connection.execute("UPDATE threads SET archived=1 WHERE id='source'")
         result = progress()
         self.assertTrue(result['ready'])
+        self.assertTrue(result['project_confirmed'])
         self.assertEqual(result['url'], 'codex://threads/new-thread')
         with patch.dict(os.environ, {'CODEX_HOME': str(self.directory)}):
             self.assertEqual(codex.latest_handoff_progress(), result)
@@ -423,6 +439,7 @@ class CodexTests(unittest.TestCase):
 
         with patch.object(os, 'environ', {**os.environ, 'CODEX_HOME': str(self.directory)}), \
              patch.object(codex.time, 'sleep'), patch.object(codex, 'locate_codex', return_value='stub'), \
+             patch.object(codex, 'handoff_project_confirmed', return_value=True), \
              patch.object(codex, 'AppServer') as app, patch.object(codex, 'delivered_to_thread', side_effect=delivered) as check:
             server = app.return_value
             self.assertFalse(codex.archive_after_delivery('source', 'source', 'project', r'C:\Project', 'digest'))
