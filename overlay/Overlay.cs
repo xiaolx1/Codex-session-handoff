@@ -61,6 +61,7 @@ internal sealed class Overlay : FloatingCard
         };
         timer = new System.Windows.Forms.Timer { Interval = 90 };
         timer.Tick += Tick;
+        Shown += async delegate { await RestoreLastHandoff(); };
         timer.Start();
     }
 
@@ -387,6 +388,23 @@ internal sealed class Overlay : FloatingCard
             ShowConfirmation(lastHandoff, "regular", false);
     }
 
+    private async Task RestoreLastHandoff()
+    {
+        try
+        {
+            Dictionary<string, object> result = await Task.Run(delegate
+            {
+                return bridge.Command(new[] { "progress", "--host", "codex" });
+            });
+            string id = OverlayAppearance.Text(result, "source_id");
+            if (!IsDisposed && lastHandoff == null && id.Length != 0)
+                lastHandoff = new Dictionary<string, object> {
+                    { "id", id }, { "title", OverlayAppearance.Text(result, "source_title") }, { "delivery", result }
+                };
+        }
+        catch (Exception) { }
+    }
+
     private void ShowConfirmation(Dictionary<string, object> data, string mode, bool preview)
     {
         HideHover();
@@ -527,6 +545,8 @@ internal sealed class ConfirmCard : HandoffCard
     private readonly CardButton execute, preview, cancel, regularMode, phaseMode, earlyMode;
     private readonly LinkLabel link, copyLink;
     private Form previewWindow;
+    private readonly System.Windows.Forms.Timer progressTimer;
+    private bool checkingProgress;
     private string mode, url;
     private bool delivered;
     internal bool Busy { get; private set; }
@@ -565,6 +585,8 @@ internal sealed class ConfirmCard : HandoffCard
         link = new LinkLabel { Text = "打开新会话", LinkColor = Color.LightSkyBlue, Visible = false };
         copyLink = new LinkLabel { Text = "复制链接", LinkColor = Color.LightSkyBlue, Visible = false };
         Controls.AddRange(new Control[] { evidenceLabel, evidenceFrame, preview, cancel, execute, feedback, link, copyLink });
+        progressTimer = new System.Windows.Forms.Timer { Interval = 3000 };
+        progressTimer.Tick += async delegate { await RefreshProgress(); };
         link.LinkClicked += delegate
         {
             try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
@@ -582,6 +604,7 @@ internal sealed class ConfirmCard : HandoffCard
         {
             if (Creating && args.CloseReason == CloseReason.UserClosing) args.Cancel = true;
         };
+        Disposed += delegate { progressTimer.Dispose(); };
         FormClosed += delegate { if (previewWindow != null) previewWindow.Close(); };
         SetMode(mode);
         Dictionary<string, object> existing = OverlayAppearance.Map(source, "delivery");
@@ -589,9 +612,8 @@ internal sealed class ConfirmCard : HandoffCard
         if (existing != null)
         {
             string storedMessage = OverlayAppearance.Text(existing, "message");
-            ShowResult(OverlayAppearance.Text(existing, "url"), OverlayAppearance.Text(existing, "title"),
-                storedMessage.Length != 0 ? storedMessage : OverlayAppearance.Text(existing, "queued") == "True"
-                ? "交接已入队，可打开新会话查看。" : "请查看侧栏，核对已保留的会话和投递状态。");
+            ShowResult(OverlayAppearance.Text(existing, "title"),
+                storedMessage.Length != 0 ? storedMessage : "正在核对交接进度…");
         }
     }
 
@@ -645,10 +667,11 @@ internal sealed class ConfirmCard : HandoffCard
                                        11, OverlayAppearance.CardMuted);
     }
 
-    protected override void OnShown(EventArgs args)
+    protected override async void OnShown(EventArgs args)
     {
         base.OnShown(args);
         if (!delivered) title.Select(title.TextLength, 0);
+        else await RefreshProgress();
     }
 
     private void SetMode(string value)
@@ -735,9 +758,10 @@ internal sealed class ConfirmCard : HandoffCard
             string kind = OverlayAppearance.Text(result, "mode");
             if (kind == "created")
             {
-                ShowResult(OverlayAppearance.Text(result, "url"), OverlayAppearance.Text(result, "title"),
+                ShowResult(OverlayAppearance.Text(result, "title"),
                     OverlayAppearance.Text(result, "message"));
                 if (DeliveryResult != null) DeliveryResult(result);
+                await RefreshProgress();
             }
             else if (kind == "preview")
             {
@@ -760,15 +784,40 @@ internal sealed class ConfirmCard : HandoffCard
         }
     }
 
-    private void ShowResult(string target, string targetTitle, string message)
+    private void ShowResult(string targetTitle, string message)
     {
         delivered = true;
-        url = target;
         title.Parent.Visible = modes.Visible = evidenceFrame.Visible = evidenceLabel.Visible = preview.Visible = execute.Visible = false;
-        link.Visible = copyLink.Visible = IsHandoffLink(url);
         cancel.Text = cancel.AccessibleName = "关闭";
         ActiveControl = cancel;
         ShowMessage(targetTitle + " · " + message);
+        progressTimer.Start();
+    }
+
+    private async Task RefreshProgress()
+    {
+        if (!Visible || checkingProgress || !string.IsNullOrEmpty(url)) return;
+        checkingProgress = true;
+        try
+        {
+            string id = OverlayAppearance.Text(source, "id");
+            Dictionary<string, object> result = await Task.Run(delegate
+            {
+                return bridge.Command(new[] { "progress", "--host", anchor.Host.Kind, "--id=" + id });
+            });
+            if (IsDisposed || OverlayAppearance.Text(result, "ok") != "True") return;
+            string target = OverlayAppearance.Text(result, "url");
+            if (OverlayAppearance.Text(result, "ready") == "True" && IsHandoffLink(target))
+            {
+                url = target;
+                progressTimer.Stop();
+                link.Visible = copyLink.Visible = true;
+            }
+            string message = OverlayAppearance.Text(result, "title") + " · " + OverlayAppearance.Text(result, "message");
+            if (message != feedback.Text) ShowMessage(message);
+        }
+        catch (Exception) { }
+        finally { checkingProgress = false; }
     }
 
     private static bool IsHandoffLink(string value)

@@ -143,7 +143,7 @@ class CodexTests(unittest.TestCase):
             ('tools/call', {'name': 'handoff_execute', 'arguments': {'thread_id': 'source', 'custom_note': 'Bearer super-secret'}}),
         ])
         self.assertEqual(replies[0]['serverInfo']['name'], 'codex-handoff')
-        self.assertEqual(len(replies[1]['tools']), 5)
+        self.assertEqual(len(replies[1]['tools']), 6)
         self.assertIn('ui/initialize', replies[3]['contents'][0]['text'])
         preview = replies[4]['structuredContent']
         self.assertEqual(preview['next_title'], '项目 V4')
@@ -304,6 +304,41 @@ class CodexTests(unittest.TestCase):
         self.rollout.write_text(json.dumps(row) + '\n', encoding='utf-8')
         self.assertFalse(codex.delivered_to_thread('source', 'project', expected))
 
+
+    def test_open_link_requires_target_first_turn_and_source_archive(self):
+        request = lambda name: ('tools/call', {'name': name, 'arguments': {'thread_id': 'source'}})
+        self.mcp([request('handoff_execute')])
+        def progress():
+            return self.mcp([request('handoff_progress')])[0]['structuredContent']
+
+        target_log = self.directory / 'target.jsonl'
+        with closing(sqlite3.connect(self.db)) as connection, connection:
+            connection.execute("INSERT INTO threads (id,cwd,rollout_path,project_id,archived) VALUES (?,?,?,?,?)",
+                               ('new-thread', r'C:\Project', str(target_log), 'project', 0))
+        self.assertNotIn('url', progress())
+        queue_args = next(entry['queue'] for entry in map(json.loads, self.trace.read_text(encoding='utf-8').splitlines())
+                          if 'queue' in entry)
+        prompt = queue_args[queue_args.index('--message') + 1]
+        def write_target(*events):
+            target_log.write_text(''.join(json.dumps({'type': 'event_msg', 'payload': event}) + '\n'
+                                          for event in events), encoding='utf-8')
+        user = {'type': 'user_message', 'message': prompt}
+        write_target(user)
+        self.assertIn('首轮', progress()['message'])
+        write_target(user, {'type': 'turn_aborted'})
+        self.assertNotIn('url', progress())
+        write_target(user, {'type': 'task_complete'})
+        self.assertIn('等待原会话归档', progress()['message'])
+        with closing(sqlite3.connect(self.db)) as connection, connection:
+            connection.execute("UPDATE threads SET archived=1 WHERE id='source'")
+        result = progress()
+        self.assertTrue(result['ready'])
+        self.assertEqual(result['url'], 'codex://threads/new-thread')
+        with patch.dict(os.environ, {'CODEX_HOME': str(self.directory)}):
+            self.assertEqual(codex.latest_handoff_progress(), result)
+        with closing(sqlite3.connect(self.db)) as connection, connection:
+            connection.execute("UPDATE threads SET archived=1 WHERE id='new-thread'")
+        self.assertNotIn('url', progress())
 
     def test_repeat_handoff_reuses_target_while_delivery_is_pending(self):
         request = ('tools/call', {'name': 'handoff_execute', 'arguments': {'thread_id': 'source'}})

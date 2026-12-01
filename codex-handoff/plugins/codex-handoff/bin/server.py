@@ -371,22 +371,22 @@ def desktop_project_id(source):
 
 
 
-def delivered_to_thread(thread_id, project_id, markdown=None, *, digest=None, cwd=None):
+def delivered_to_thread(thread_id, project_id, markdown=None, *, digest=None, cwd=None, completed=False):
     expected = digest if digest is not None else delivery_digest(markdown)
     home = Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex')))
     db = home / 'state_5.sqlite'
     try:
         with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)) as conn:
-            row = conn.execute('SELECT rollout_path, project_id, cwd FROM threads WHERE id = ?', (thread_id,)).fetchone()
-        if not row or (project_id and row[1] != project_id):
+            row = conn.execute('SELECT rollout_path, project_id, cwd, archived FROM threads WHERE id = ?', (thread_id,)).fetchone()
+        if not row or row[3] or (project_id and row[1] != project_id):
             return False
         if cwd is not None and path_key(normalize_path(row[2])) != path_key(cwd):
             return False
         with Path(normalize_path(row[0])).open(encoding='utf-8') as stream:
             # The submitted handoff is the first user prompt of a newly created thread.
-            for _ in range(128):
-                line = stream.readline()
-                if not line:
+            matched = False
+            for index, line in enumerate(stream):
+                if index >= 128 and not matched:
                     break
                 try:
                     record = json.loads(line)
@@ -395,6 +395,11 @@ def delivered_to_thread(thread_id, project_id, markdown=None, *, digest=None, cw
                 if not isinstance(record, dict) or not isinstance(record.get('payload'), dict):
                     continue
                 payload = record['payload']
+                if matched and record.get('type') == 'event_msg':
+                    if payload.get('type') == 'task_complete':
+                        return True
+                    if payload.get('type') == 'turn_aborted':
+                        return False
                 item = payload.get('item')
                 if (record.get('type') == 'event_msg' and payload.get('type') == 'item_completed'
                         and isinstance(item, dict)
@@ -408,7 +413,9 @@ def delivered_to_thread(thread_id, project_id, markdown=None, *, digest=None, cw
                 else:
                     continue
                 if isinstance(body, str) and delivery_digest(body) == expected:
-                    return True
+                    if not completed:
+                        return True
+                    matched = True
     except (OSError, UnicodeError, sqlite3.Error):
         pass
     return False
@@ -478,6 +485,33 @@ def read_delivery_receipt(source):
     raise RuntimeError('原会话的交接记录与当前工作区不一致。')
 
 
+def handoff_progress(source_id):
+    home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
+    db = home / 'state_5.sqlite'
+    if not source_id or not db.is_file():
+        raise ValueError('未找到原会话的交接状态。')
+    with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)) as conn:
+        row = conn.execute('SELECT cwd, archived, name, title FROM threads WHERE id = ?', (source_id,)).fetchone()
+    if not row:
+        raise ValueError('未找到原会话的交接状态。')
+    receipt = read_delivery_receipt({'id': source_id, 'cwd': normalize_path(row[0])})
+    if not receipt:
+        raise ValueError('交接记录暂未生成。')
+    data = {'source_id': source_id, 'source_title': display_title({'id': source_id, 'name': row[2], 'title': row[3]}),
+            'title': receipt['title'], 'queued': bool(receipt.get('queued')), 'ready': False}
+    target, digest = receipt['target'], receipt.get('digest')
+    if not target or not digest:
+        return {**data, 'message': '正在核对新会话和投递记录。'}
+    scope = {'digest': digest, 'cwd': receipt['cwd']}
+    if not delivered_to_thread(target, receipt['project'], **scope):
+        return {**data, 'message': '正在等待新会话接收交接文档…'}
+    if not delivered_to_thread(target, receipt['project'], completed=True, **scope):
+        return {**data, 'message': '新会话正在接手，等首轮结束后即可打开。'}
+    if not row[1]:
+        return {**data, 'message': '新会话已接手，正在等待原会话归档…'}
+    return {**data, 'ready': True, 'url': f'codex://threads/{target}', 'message': '交接已完成，可以打开新会话。'}
+
+
 def save_delivery_receipt(receipt):
     path = delivery_receipt_path(receipt['source'])
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -488,6 +522,18 @@ def save_delivery_receipt(receipt):
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def latest_handoff_progress():
+    directory = delivery_receipt_path('').parent
+    entries = sorted(directory.glob('*.json'), key=lambda path: path.stat().st_mtime_ns, reverse=True)
+    for entry in entries:
+        try:
+            receipt = json.loads(entry.read_text(encoding='utf-8'))
+            return handoff_progress(receipt['source'])
+        except (OSError, ValueError, RuntimeError, KeyError, sqlite3.Error):
+            continue
+    return None
 
 
 def matching_queue_item(server, target, digest):
@@ -562,7 +608,7 @@ def archive_after_delivery(source, target, project, cwd, digest):
                 return False
             if row[1]:
                 return True
-            if not delivered_to_thread(target, project, digest=digest, cwd=cwd) or source_turn_running(row[0]):
+            if not delivered_to_thread(target, project, digest=digest, cwd=cwd, completed=True) or source_turn_running(row[0]):
                 continue
             server = AppServer(locate_codex())
             try:
@@ -592,7 +638,7 @@ def start_delivery_worker(command, source, target, project, cwd, digest):
 def schedule_archive(source, target, project, cwd, digest, *, resume=False):
     worker = '--deliver-and-archive' if resume else '--archive-after-delivery'
     if start_delivery_worker(worker, source, target, project, cwd, digest):
-        return '交接包送达且原会话当前回合结束后，将自动归档原会话。'
+        return '新会话完成首轮且原会话当前回合结束后，将自动归档原会话。'
     return '归档未启动，可在确认送达后从侧栏归档原会话。'
 
 
@@ -728,13 +774,14 @@ def execute_locked(arguments, data):
 
 def handle(name, arguments, meta):
     try:
-        if name not in ('open_handoff_panel', 'handoff_status', 'handoff_defer', 'handoff_preview', 'handoff_execute'):
+        if name not in ('open_handoff_panel', 'handoff_status', 'handoff_defer', 'handoff_preview', 'handoff_execute', 'handoff_progress'):
             raise ValueError('未知工具')
         lightweight = name in ('open_handoff_panel', 'handoff_status', 'handoff_defer')
         if name in ('handoff_execute', 'handoff_defer') and not (
                 arguments.get('thread_id') or meta.get('threadId') or meta.get('thread_id')):
             raise ValueError('请先选择要交接的源会话。')
-        data = source_status(arguments, meta, notify=lightweight, defer=name == 'handoff_defer')
+        data = (handoff_progress(arguments.get('thread_id')) if name == 'handoff_progress'
+                else source_status(arguments, meta, notify=lightweight, defer=name == 'handoff_defer'))
         if name == 'handoff_preview':
             data = preview(arguments, meta, data)
         if name == 'handoff_execute':
@@ -748,10 +795,10 @@ def handle(name, arguments, meta):
 
 
 TOOLS = []
-for name, description in [('open_handoff_panel', '打开 Codex 会话交接面板'), ('handoff_status', '刷新会话健康状态'), ('handoff_defer', '设置或取消待交接标记'), ('handoff_preview', '生成六章节交接预览'), ('handoff_execute', '同项目创建新会话并入队交接文档')]:
+for name, description in [('open_handoff_panel', '打开 Codex 会话交接面板'), ('handoff_status', '刷新会话健康状态'), ('handoff_defer', '设置或取消待交接标记'), ('handoff_preview', '生成六章节交接预览'), ('handoff_execute', '同项目创建新会话并入队交接文档'), ('handoff_progress', '核对交接完成状态')]:
     properties = {'thread_id': {'type': 'string'}, 'max_turns': {'type': 'integer', 'minimum': 6, 'maximum': 10, 'default': 8}, 'custom_note': {'type': 'string'}}
     properties.update(trigger_type={'type': 'string'}, excluded_attempts={'type': 'string'}, target_title={'type': 'string'})
-    metadata = {'ui': {'visibility': ['app'] if name in ('handoff_status', 'handoff_defer') else ['app', 'model']}}
+    metadata = {'ui': {'visibility': ['app'] if name in ('handoff_status', 'handoff_defer', 'handoff_progress') else ['app', 'model']}}
     if name == 'open_handoff_panel':
         metadata['ui']['resourceUri'] = URI
         metadata['openai/ui'] = {'entrypoints': [{'type': 'thread'}]}

@@ -56,6 +56,9 @@ def dispatch(args):
         pending = None if args.command == 'status' else args.command == 'defer'
         return status(args.host, getattr(args, 'title', None) or '', args.id, defer=pending)
     module = server(args.host)
+    if args.command == 'progress':
+        data = module.handoff_progress(args.id) if args.id else module.latest_handoff_progress()
+        return dict(ok=True, **(data or {}))
     options = {'thread_id': args.id,
                'max_turns': args.max_turns, 'custom_note': args.custom_note,
                'excluded_attempts': args.excluded_attempts}
@@ -89,13 +92,13 @@ def parser():
     root = argparse.ArgumentParser()
     subcommands = root.add_subparsers(dest='command', required=True)
     subcommands.add_parser('serve-status')
-    for command in ('status', 'defer', 'undefer', 'preview', 'execute'):
+    for command in ('status', 'defer', 'undefer', 'preview', 'execute', 'progress'):
         sub = subcommands.add_parser(command)
         sub.add_argument('--host', required=True, choices=('codex',))
-        sub.add_argument('--id', required=command != 'status')
+        sub.add_argument('--id', required=command not in ('status', 'progress'))
         if command == 'status':
             sub.add_argument('--title')
-        if command in ('status', 'defer', 'undefer'):
+        if command in ('status', 'defer', 'undefer', 'progress'):
             continue
         sub.add_argument('--target-title')
         sub.add_argument('--trigger-type', choices=TRIGGERS)

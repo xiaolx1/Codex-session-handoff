@@ -85,6 +85,8 @@ let previewEdited = false;
 let choicesKey = '';
 let dismissedNotice = '';
 let resultShown = false;
+let progressChecking = false;
+let progressReady = false;
 const send = message => window.parent.postMessage({jsonrpc: '2.0', ...message}, '*');
 const setText = (id, value) => { if ($(id).textContent !== value) $(id).textContent = value; };
 
@@ -123,7 +125,10 @@ function info(data) {
     if (data.delivery && !$('confirmation').hidden) setConfirmation(false);
     if (!titleEdited && $('confirmation').hidden && $('title').value !== data.next_title) $('title').value = data.next_title;
     syncControls();
-    if (data.delivery && !resultShown) showResult(data.delivery, true);
+    if (data.delivery && !resultShown) {
+        showResult(data.delivery, true);
+        checkProgress();
+    }
     paint(data.health);
 }
 
@@ -279,11 +284,7 @@ function setConfirmation(open, focus = false) {
 function confirmation() {
     if (busy || !latest.current || !$('title').value.trim()) return;
     if (latest.delivery) {
-        run('正在核对交接状态…', async () => {
-            const data = await call('handoff_status', metadata());
-            info(data);
-            if (data.delivery) showResult(data.delivery, true);
-        });
+        checkProgress(true);
         return;
     }
     if (!$('confirmation').hidden) { setConfirmation(false, true); return; }
@@ -333,6 +334,7 @@ $('source').onchange = () => {
     previewKey = saved?.previewKey || '';
     previewEdited = saved?.previewEdited || false;
     resultShown = false;
+    progressReady = false;
     $('previewBox').hidden = !previewKey;
     $('success').replaceChildren();
     setText('feedback', '');
@@ -359,14 +361,28 @@ $('copy').onclick = async () => {
 function showResult(result, existing = false) {
     resultShown = true;
     setText('handoff', '查看进度');
-    const link = /^codex:\/\/threads\/[\w-]+$/.test(result.url || '') ? document.createElement('a') : null;
+    const link = result.ready === true && /^codex:\/\/threads\/[\w-]+$/.test(result.url || '') ? document.createElement('a') : null;
     if (link) {
         link.href = result.url;
         link.textContent = '打开新会话 · ' + result.title;
         $('success').replaceChildren(link);
+        progressReady = true;
     }
-    if (existing) setText('feedback', result.queued ? '交接已入队，可打开新会话查看。'
-        : link ? '已保留新会话，可以查看投递进度。' : '正在核对先前创建结果，请先查看侧栏。');
+    if (existing || result.message) setText('feedback', result.message || '正在核对交接进度…');
+}
+
+async function checkProgress(manual = false) {
+    if (!hostReady || !latest.delivery || progressChecking || progressReady) return;
+    const selected = source;
+    progressChecking = true;
+    try {
+        const result = await call('handoff_progress', {[sourceKey]:selected});
+        if (selected === source) showResult(result);
+    } catch (error) {
+        if (manual && selected === source) setText('feedback', error.message);
+    } finally {
+        progressChecking = false;
+    }
 }
 
 async function execute() {
@@ -390,6 +406,7 @@ async function execute() {
     setText('feedback', result?.error || result?.warning || (result?.url
         ? (result.delivery_confirmed ? '交接已送达。' : '交接已入队，等待新会话接收。') + (result.archive_message || '')
         : '交接未确认，可刷新查看进度。'));
+    if (result?.url) checkProgress();
 }
 $('create').onclick = () => run('正在保存并投递交接…', execute);
 
@@ -401,7 +418,12 @@ $('create').onclick = () => run('正在保存并投递交接…', execute);
         send({method:'ui/notifications/initialized',params:{}});
         hostReady = true;
         setTimeout(() => { if (!latest.current && !sawHostResult) refresh(); }, 300);
-        setInterval(() => { if (!document.hidden) refresh(Boolean(latest.current)); }, 5000);
+        setInterval(() => {
+            if (!document.hidden) {
+                if (latest.delivery) checkProgress();
+                else refresh(Boolean(latest.current));
+            }
+        }, 3000);
         document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(true); });
     } catch (error) { $('feedback').textContent = error.message; }
 })();
