@@ -22,7 +22,7 @@ Requires Windows x64, Codex Desktop, and Python 3.10+ on PATH.
 
 **Option 2 — One-click installer.** Download the Windows x64 ZIP from the [GitHub Release](https://github.com/xiaolx1/Codex-session-handoff/releases/latest), extract the entire archive, double-click `Install.cmd`, then restart Codex Desktop.
 
-The ZIP includes the prebuilt overlay and requires no Git. To reopen the overlay, choose **Codex Session Handoff** from the Windows Start menu. Use the overlay context menu to mark a chat for later handoff or remove the marker.
+The ZIP includes the prebuilt overlay and requires no Git. After installation, the overlay starts automatically when the current user signs in to Windows. Turn it off in **Settings → Apps → Startup**, or reopen it manually from **Codex Session Handoff** in the Start menu. Use the overlay context menu to mark a chat for later handoff or remove the marker.
 
 If you already have a source checkout, run:
 

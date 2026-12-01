@@ -51,4 +51,20 @@ if ($programs -and (Test-Path -LiteralPath $programs)) {
     }
 }
 & (Join-Path $install 'overlay\start_overlay.ps1') -PythonPath $python
+$startup = [Environment]::GetFolderPath([Environment+SpecialFolder]::Startup)
+try {
+    if (-not $startup) { throw 'Windows Startup folder is unavailable.' }
+    New-Item -ItemType Directory -Path $startup -Force | Out-Null
+    $shell = New-Object -ComObject WScript.Shell
+    $shortcut = $shell.CreateShortcut((Join-Path $startup 'Codex Session Handoff.lnk'))
+    $shortcut.TargetPath = $installedBinary
+    $shortcut.WorkingDirectory = Join-Path $install 'overlay'
+    $bridge = Join-Path $install 'overlay\bridge.py'
+    $shortcut.Arguments = '--python "' + $python + '" --bridge "' + $bridge + '"'
+    $shortcut.Description = 'Start the Codex Session Handoff overlay at Windows sign-in'
+    $shortcut.Save()
+    Write-Host 'The overlay will start automatically when you sign in to Windows.'
+} catch {
+    Write-Warning ("Could not enable Windows sign-in startup: " + $_.Exception.Message)
+}
 Write-Host "Installed in $install"
