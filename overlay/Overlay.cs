@@ -19,8 +19,8 @@ internal sealed class Overlay : FloatingCard
     private readonly CapsuleActionButton action;
     private readonly ToolTip notices = new ToolTip();
     private Dock dock;
-    private DateTime anchorAt, nextProbe, nextStatus, confirmOpenedAt, hoverAt, nextLampPaint;
-    private bool probing, fetching, hovering, checkingSource, changingMarker;
+    private DateTime anchorAt, nextProbe, nextStatus, confirmOpenedAt, hoverAt, nextLampPaint, nextArchiveSweep;
+    private bool probing, fetching, hovering, checkingSource, changingMarker, sweepingArchives;
     private IntPtr hostWindow;
     private Dictionary<string, object> snapshot;
     private Dictionary<string, object> lastHandoff;
@@ -85,7 +85,7 @@ internal sealed class Overlay : FloatingCard
         };
         timer = new System.Windows.Forms.Timer { Interval = 90 };
         timer.Tick += Tick;
-        Shown += async delegate { await RestoreLastHandoff(); };
+        Shown += async delegate { await RestoreLastHandoff(); StartArchiveSweep(); };
         timer.Start();
     }
 
@@ -94,6 +94,8 @@ internal sealed class Overlay : FloatingCard
     {
         if (args.Length == 3 && args[0] == "--verify-project-sidebar")
             return HostSignal.ProjectShowsChat(args[1], args[2]) ? 0 : 1;
+        if (args.Length == 3 && (args[0] == "--archive-project-chat" || args[0] == "--archive-project-chat-silent"))
+            return HostSignal.ArchiveProjectChat(args[1], args[2], args[0] == "--archive-project-chat") ? 0 : 1;
 
         bool created;
         using (Mutex single = new Mutex(true, @"Local\SessionHandoffOverlay_SingleInstance", out created))
@@ -202,7 +204,7 @@ internal sealed class Overlay : FloatingCard
                 {
                     UpdateStatus(null);
                     nextStatus = DateTime.MinValue;
-                    if (confirm != null && !confirm.Creating) confirm.Close();
+                    if (confirm != null && !confirm.Creating && !confirm.KeepOpenOnSwitch) confirm.Close();
                 }
                 dock = candidate;
                 anchorAt = DateTime.UtcNow;
@@ -218,6 +220,7 @@ internal sealed class Overlay : FloatingCard
             }
         }
         if (dock != null && !fetching && DateTime.UtcNow >= nextStatus) RefreshStatus();
+        if (!sweepingArchives && DateTime.UtcNow >= nextArchiveSweep) StartArchiveSweep();
     }
 
     private static string lastDiagText;
@@ -442,6 +445,19 @@ internal sealed class Overlay : FloatingCard
             ShowConfirmation(lastHandoff, "regular", false);
     }
 
+    private async void StartArchiveSweep()
+    {
+        if (sweepingArchives) return;
+        sweepingArchives = true;
+        nextArchiveSweep = DateTime.UtcNow.AddMinutes(5);
+        try
+        {
+            await Task.Run(delegate { bridge.Command(new[] { "sweep-archives", "--host", "codex" }); });
+        }
+        catch (Exception) { }
+        finally { sweepingArchives = false; }
+    }
+
     private async Task RestoreLastHandoff()
     {
         try
@@ -602,11 +618,12 @@ internal sealed class ConfirmCard : HandoffCard
     private readonly LinkLabel link, copyLink;
     private Form previewWindow;
     private readonly System.Windows.Forms.Timer progressTimer;
-    private bool checkingProgress;
+    private bool checkingProgress, progressComplete;
     private string mode, url;
     private bool delivered;
     internal bool Busy { get; private set; }
     internal bool Creating { get; private set; }
+    internal bool KeepOpenOnSwitch { get { return delivered && !progressComplete; } }
     internal event Action<Dictionary<string, object>> DeliveryResult;
     internal bool IsAnchoredTo(HostSignal host) { return anchor.Host.Window == host.Window && anchor.Host.Title == host.Title; }
 
@@ -641,12 +658,11 @@ internal sealed class ConfirmCard : HandoffCard
         link = new LinkLabel { Text = "打开新会话", LinkColor = Color.LightSkyBlue, Visible = false };
         copyLink = new LinkLabel { Text = "复制链接", LinkColor = Color.LightSkyBlue, Visible = false };
         Controls.AddRange(new Control[] { evidenceLabel, evidenceFrame, preview, cancel, execute, feedback, link, copyLink });
-        progressTimer = new System.Windows.Forms.Timer { Interval = 3000 };
+        progressTimer = new System.Windows.Forms.Timer { Interval = 2000 };
         progressTimer.Tick += async delegate { await RefreshProgress(); };
         link.LinkClicked += delegate
         {
-            try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
-            catch (System.ComponentModel.Win32Exception) { ShowMessage("无法打开链接，可以复制后使用"); }
+            if (!TryOpenHandoffLink()) ShowMessage("无法打开链接，可以复制后使用");
         };
         copyLink.LinkClicked += delegate { if (Copy(url)) ShowMessage("已复制新会话链接"); };
         KeyPreview = true;
@@ -750,10 +766,18 @@ internal sealed class ConfirmCard : HandoffCard
             Arrange(evidenceFrame, 16, row + 20, 312, 46);
             row += 77;
         }
-        Arrange(preview, 16, row, 50, 28);
-        Arrange(cancel, 203, row, 50, 28);
-        Arrange(execute, 261, row, 67, 28);
-        row += 28;
+        if (delivered)
+        {
+            Arrange(cancel, 278, row, 50, 28);
+            row += 28;
+        }
+        else
+        {
+            Arrange(preview, 16, row, 50, 28);
+            Arrange(cancel, 203, row, 50, 28);
+            Arrange(execute, 261, row, 67, 28);
+            row += 28;
+        }
         if (feedback.Text.Length > 0)
         {
             Size size = TextRenderer.MeasureText(feedback.Text, feedback.Font, new Size(Dip(312), int.MaxValue), TextFormatFlags.WordBreak);
@@ -805,7 +829,7 @@ internal sealed class ConfirmCard : HandoffCard
         Creating = !onlyPreview;
         cancel.Enabled = onlyPreview;
         execute.Enabled = preview.Enabled = title.Enabled = evidence.Enabled = modes.Enabled = false;
-        ShowMessage(onlyPreview ? "正在生成预览…" : "正在保存并投递交接…");
+        ShowMessage(onlyPreview ? "正在生成预览…" : "正在创建新会话并完成首轮确认…");
         List<string> arguments = Arguments(onlyPreview);
         try
         {
@@ -814,9 +838,17 @@ internal sealed class ConfirmCard : HandoffCard
             string kind = OverlayAppearance.Text(result, "mode");
             if (kind == "created")
             {
+                string createdUrl = OverlayAppearance.Text(result, "url");
+                if (IsHandoffLink(createdUrl))
+                {
+                    url = createdUrl;
+                    link.Visible = copyLink.Visible = true;
+                }
                 ShowResult(OverlayAppearance.Text(result, "title"),
                     OverlayAppearance.Text(result, "message"));
                 if (DeliveryResult != null) DeliveryResult(result);
+                if (IsHandoffLink(url) && !TryOpenHandoffLink())
+                    ShowMessage(feedback.Text + "。可点击「打开新会话」继续。");
                 await RefreshProgress();
             }
             else if (kind == "preview")
@@ -852,7 +884,7 @@ internal sealed class ConfirmCard : HandoffCard
 
     private async Task RefreshProgress()
     {
-        if (!Visible || checkingProgress || !string.IsNullOrEmpty(url)) return;
+        if (!Visible || checkingProgress || progressComplete) return;
         checkingProgress = true;
         try
         {
@@ -863,17 +895,33 @@ internal sealed class ConfirmCard : HandoffCard
             });
             if (IsDisposed || OverlayAppearance.Text(result, "ok") != "True") return;
             string target = OverlayAppearance.Text(result, "url");
-            if (OverlayAppearance.Text(result, "ready") == "True" && IsHandoffLink(target))
+            if (IsHandoffLink(target))
             {
                 url = target;
-                progressTimer.Stop();
                 link.Visible = copyLink.Visible = true;
+            }
+            if (OverlayAppearance.Text(result, "ready") == "True" ||
+                OverlayAppearance.Text(result, "archived") == "True")
+            {
+                progressComplete = true;
+                progressTimer.Stop();
             }
             string message = OverlayAppearance.Text(result, "title") + " · " + OverlayAppearance.Text(result, "message");
             if (message != feedback.Text) ShowMessage(message);
         }
         catch (Exception) { }
         finally { checkingProgress = false; }
+    }
+
+    private bool TryOpenHandoffLink()
+    {
+        if (!IsHandoffLink(url)) return false;
+        try
+        {
+            using (Process process = Process.Start(new ProcessStartInfo(url) { UseShellExecute = true })) { }
+            return true;
+        }
+        catch (System.ComponentModel.Win32Exception) { return false; }
     }
 
     private static bool IsHandoffLink(string value)

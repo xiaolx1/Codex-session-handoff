@@ -154,7 +154,12 @@ def render_handoff_markdown(*, current_title='', conversation_id='', next_title=
 
 
 def takeover_instruction(title):
-    return f'你已通过自动交接接手 {title}。请先用 5 行以内简明确认你已掌握的当前状态、硬约束与第一步动作，然后直接执行或待命。'
+    return (
+        f'你已通过自动交接接手 {title}。'
+        '首轮不要调用任何工具、不要读取外部文件、不要执行项目排查、测试或修改命令；'
+        '请先用 5 行以内简明确认已接手并记住本地 handoff.md 路径，然后等待用户下一步指令。'
+        '收到用户下一条正式指令后，再读取并按需更新本地 handoff.md。'
+    )
 
 
 def limit_document(markdown):

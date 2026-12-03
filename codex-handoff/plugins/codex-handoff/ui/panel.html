@@ -362,13 +362,13 @@ $('copy').onclick = async () => {
 function showResult(result, existing = false) {
     resultShown = true;
     setText('handoff', '查看进度');
-    const link = result.ready === true && /^codex:\/\/threads\/[\w-]+$/.test(result.url || '') ? document.createElement('a') : null;
+    const link = /^codex:\/\/threads\/[\w-]+$/.test(result.url || '') ? document.createElement('a') : null;
     if (link) {
         link.href = result.url;
         link.textContent = '打开新会话 · ' + result.title;
         $('success').replaceChildren(link);
-        progressReady = true;
     }
+    if (result.ready === true || result.archived === true) progressReady = true;
     if (existing || result.message) setText('feedback', result.message || '正在核对交接进度…');
 }
 

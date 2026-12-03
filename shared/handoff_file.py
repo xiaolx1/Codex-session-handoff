@@ -96,5 +96,5 @@ class HandoffStore:
         self.bind(source_id, task_id)
         return {'task_id': task_id, 'handoff_path': str(path), 'handoff_markdown': text, 'redacted_count': count + additional,
                 'handoff_prompt': '\n'.join((OPENING, f'任务标识：{task_id}', f'文件：`{path}`',
-                    '以文件里的当前状态和有效要求为准。开始前核对尚未验证的内容；工作有进展时，更新同一个文件中的进度、验证和下一步。',
+                    '完整任务背景、要求、进度与下一步已保存在上述 handoff.md；收到用户后续指令并推进时，先读取并更新同一个文件中的进度、验证和下一步。',
                     takeover_instruction(title)))}

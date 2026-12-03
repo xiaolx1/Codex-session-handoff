@@ -1,8 +1,10 @@
 using System;
 using System.Diagnostics;
 using System.Drawing;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Windows.Automation;
 
 internal sealed class HostSignal
@@ -44,21 +46,183 @@ internal sealed class HostSignal
                 HostSignal host = FromWindow(window);
                 if (host == null || host.Kind != "codex") return true;
                 AutomationElement root = AutomationElement.FromHandle(window);
+                host.Title = "";
+                host.ReadChatTitle(root);
+                if (string.Equals((host.Title ?? "").Trim(), title, StringComparison.Ordinal))
+                {
+                    seen = true;
+                    return false;
+                }
                 Condition listName = new OrCondition(
                     new PropertyCondition(AutomationElement.NameProperty, project + " 中的聊天"),
                     new PropertyCondition(AutomationElement.NameProperty, "Chats in " + project));
                 var lists = root.FindAll(TreeScope.Descendants, new AndCondition(listName,
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.List)));
                 if (lists.Count != 1) return true;
-                var matches = lists[0].FindAll(TreeScope.Descendants, new AndCondition(
-                    new PropertyCondition(AutomationElement.NameProperty, title),
-                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button)));
-                seen = matches.Count == 1;
+                var buttons = lists[0].FindAll(TreeScope.Descendants,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+                int matched = 0;
+                foreach (AutomationElement button in buttons)
+                {
+                    if (MatchesChatTitle(button.Current.Name, title)) matched++;
+                }
+                seen = matched == 1;
             }
             catch (Exception) { }
             return !seen;
         }, IntPtr.Zero);
         return seen;
+    }
+
+    internal static bool ArchiveProjectChat(string project, string title, bool allowHover)
+    {
+        bool invoked = false;
+        string diag = "no-codex-window";
+        Native.EnumWindows(delegate(IntPtr window, IntPtr unused)
+        {
+            try
+            {
+                if (!Native.IsWindowVisible(window)) return true;
+                HostSignal host = FromWindow(window);
+                if (host == null || host.Kind != "codex") return true;
+                AutomationElement root = AutomationElement.FromHandle(window);
+                Condition listName = new OrCondition(
+                    new PropertyCondition(AutomationElement.NameProperty, project + " 中的聊天"),
+                    new PropertyCondition(AutomationElement.NameProperty, "Chats in " + project));
+                var lists = root.FindAll(TreeScope.Descendants, new AndCondition(listName,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.List)));
+                if (lists.Count != 1) { diag = "lists=" + lists.Count; return true; }
+                AutomationElement list = lists[0];
+                var buttons = list.FindAll(TreeScope.Descendants,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+                AutomationElement chatButton = null;
+                int matched = 0;
+                foreach (AutomationElement button in buttons)
+                {
+                    if (MatchesChatTitle(button.Current.Name, title))
+                    {
+                        chatButton = button;
+                        matched++;
+                    }
+                }
+                if (matched != 1 || chatButton == null) { diag = "matched=" + matched; return true; }
+                AutomationElement row = RowContainer(chatButton, list);
+                AutomationElement archive = FindArchiveButton(row);
+                if (archive != null && InvokeElement(archive))
+                {
+                    invoked = true;
+                    diag = "inline-invoked";
+                    return false;
+                }
+                if (!allowHover || window != Native.GetForegroundWindow())
+                {
+                    diag = "inline-missing hover=" + (allowHover ? "not-fg" : "disabled");
+                    return true;
+                }
+                System.Windows.Rect rect = row.Current.BoundingRectangle;
+                if (rect.IsEmpty || double.IsInfinity(rect.X) || rect.Width < 20 || rect.Height < 10)
+                {
+                    rect = chatButton.Current.BoundingRectangle;
+                }
+                Rectangle visible = Rectangle.Intersect(host.Client, Rectangle.FromLTRB(
+                    (int)rect.Left, (int)rect.Top, (int)Math.Ceiling(rect.Right), (int)Math.Ceiling(rect.Bottom)));
+                if (visible.IsEmpty) { diag = "row-offscreen"; return true; }
+                Native.Point saved;
+                bool hadCursor = Native.GetCursorPos(out saved);
+                try
+                {
+                    int hx = visible.Left + Math.Max(4, visible.Width - Math.Min(28, visible.Width / 4));
+                    int hy = visible.Top + visible.Height / 2;
+                    Native.SetCursorPos(hx, hy);
+                    Thread.Sleep(240);
+                    archive = FindArchiveButton(row);
+                    if (archive == null) archive = FindArchiveButton(RowContainer(chatButton, list));
+                    if (archive != null && InvokeElement(archive))
+                    {
+                        invoked = true;
+                        diag = "hover-invoked";
+                        return false;
+                    }
+                    diag = archive == null ? "hover-not-found" : "hover-invoke-failed";
+                }
+                finally
+                {
+                    if (hadCursor) Native.SetCursorPos(saved.X, saved.Y);
+                }
+            }
+            catch (Exception ex) { diag = "err:" + ex.GetType().Name; }
+            return !invoked;
+        }, IntPtr.Zero);
+        WriteArchiveDiag(diag, allowHover);
+        return invoked;
+    }
+
+    private static bool MatchesChatTitle(string raw, string title)
+    {
+        if (string.IsNullOrEmpty(raw) || string.IsNullOrEmpty(title)) return false;
+        string trimmed = raw.Trim();
+        if (string.Equals(trimmed, title, StringComparison.Ordinal)) return true;
+        int nl = trimmed.IndexOfAny(new char[] { '\r', '\n' });
+        if (nl > 0 && string.Equals(trimmed.Substring(0, nl).Trim(), title, StringComparison.Ordinal)) return true;
+        return false;
+    }
+
+    private static AutomationElement RowContainer(AutomationElement chatButton, AutomationElement list)
+    {
+        AutomationElement current = chatButton;
+        TreeWalker walker = TreeWalker.ControlViewWalker;
+        for (int depth = 0; depth < 3; depth++)
+        {
+            AutomationElement parent = walker.GetParent(current);
+            if (parent == null || Automation.Compare(parent, list)) break;
+            current = parent;
+            if (parent.Current.ControlType == ControlType.ListItem) break;
+        }
+        return current;
+    }
+
+    private static AutomationElement FindArchiveButton(AutomationElement container)
+    {
+        if (container == null) return null;
+        var buttons = container.FindAll(TreeScope.Descendants,
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+        AutomationElement found = null;
+        int count = 0;
+        foreach (AutomationElement button in buttons)
+        {
+            string name = (button.Current.Name ?? "").Trim();
+            if (name.Length == 0) continue;
+            if (name.IndexOf("取消归档", StringComparison.Ordinal) >= 0 ||
+                name.IndexOf("unarchive", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+            if (name.IndexOf("归档", StringComparison.Ordinal) >= 0 ||
+                name.IndexOf("archive", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                found = button;
+                count++;
+            }
+        }
+        return count == 1 ? found : null;
+    }
+
+    private static bool InvokeElement(AutomationElement element)
+    {
+        object pattern;
+        if (element.TryGetCurrentPattern(InvokePattern.Pattern, out pattern))
+        {
+            ((InvokePattern)pattern).Invoke();
+            return true;
+        }
+        return false;
+    }
+
+    private static void WriteArchiveDiag(string diag, bool allowHover)
+    {
+        try
+        {
+            File.WriteAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "last_archive.log"),
+                DateTime.Now.ToString("HH:mm:ss") + " hover=" + (allowHover ? "1" : "0") + " " + diag);
+        }
+        catch { }
     }
 
     internal void ReadChatTitle(AutomationElement root)
@@ -98,6 +262,8 @@ internal static class Native
     [DllImport("user32.dll")] internal static extern bool GetClientRect(IntPtr window, out Rect rect);
     [DllImport("user32.dll")] internal static extern bool GetWindowRect(IntPtr window, out Rect rect);
     [DllImport("user32.dll")] internal static extern bool ClientToScreen(IntPtr window, ref Point point);
+    [DllImport("user32.dll")] internal static extern bool GetCursorPos(out Point point);
+    [DllImport("user32.dll")] internal static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] internal static extern bool EnumWindows(EnumCallback callback, IntPtr data);
     [DllImport("user32.dll")] internal static extern int GetWindowLong(IntPtr window, int index);
     [DllImport("user32.dll")] internal static extern short GetAsyncKeyState(int key);

@@ -101,9 +101,14 @@ class OverlayBridgeTests(unittest.TestCase):
         trace = [json.loads(line) for line in self.trace.read_text(encoding='utf-8').splitlines()]
         self.assertEqual(trace[2]['params']['cwd'], str(self.root))
         self.assertEqual(trace[3]['params']['name'], '项目 V4')
-        self.assertEqual(trace[-1]['queue'][:3], ['--thread', 'new-thread', '--message'])
-        self.assertIn('请先用 5 行以内', trace[-1]['queue'][3])
-        self.assertIn(data['handoff_path'], trace[-1]['queue'][3])
+        turn = next(row for row in trace if row.get('method') == 'turn/start')
+        self.assertEqual(turn['params']['threadId'], 'new-thread')
+        self.assertEqual(turn['params']['effort'], 'low')
+        prompt = turn['params']['input'][0]['text']
+        self.assertIn('首轮不要调用任何工具', prompt)
+        self.assertIn('请先用 5 行以内', prompt)
+        self.assertIn(data['handoff_path'], prompt)
+        self.assertTrue(data['delivery_confirmed'])
         self.assertTrue(Path(data['handoff_path']).is_file())
         self.assertEqual(self.db.read_bytes(), original)
 
@@ -141,3 +146,8 @@ class OverlayBridgeTests(unittest.TestCase):
         self.assertFalse(self.cli('status', '--host', 'codex', '--id', 'sibling')['health']['handoff_pending'])
         self.cli('undefer', '--host', 'codex', '--id', 'source')
         self.assertFalse(self.cli('status', '--host', 'codex', '--id', 'source')['health']['handoff_pending'])
+
+    def test_sweep_archives_command_returns_empty_when_none_deferred(self):
+        data = self.cli('sweep-archives', '--host', 'codex')
+        self.assertEqual(data['archived'], [])
+        self.assertEqual(data['deferred'], [])

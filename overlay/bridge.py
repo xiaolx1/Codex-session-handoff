@@ -59,6 +59,9 @@ def dispatch(args):
     if args.command == 'progress':
         data = module.handoff_progress(args.id, resume_archive=True) if args.id else module.latest_handoff_progress()
         return dict(ok=True, **(data or {}))
+    if args.command == 'sweep-archives':
+        data = module.sweep_deferred_archives()
+        return dict(ok=True, **data)
     options = {'thread_id': args.id,
                'max_turns': args.max_turns, 'custom_note': args.custom_note,
                'excluded_attempts': args.excluded_attempts}
@@ -72,7 +75,10 @@ def dispatch(args):
     ok = not response['isError']
     if create:
         confirmed = data.get('delivery_confirmed', False)
-        message = ('交接包已到达新会话' if confirmed else '交接包已入队，等待新会话接收')
+        if data.get('turn_completed'):
+            message = '首轮已确认接手'
+        else:
+            message = ('交接包已到达新会话' if confirmed else '交接包已入队，等待新会话接收')
         if data.get('archive_message'):
             message += '。' + data['archive_message']
         return dict(ok=ok, mode='created' if data.get('url') else 'error',
@@ -92,9 +98,11 @@ def parser():
     root = argparse.ArgumentParser()
     subcommands = root.add_subparsers(dest='command', required=True)
     subcommands.add_parser('serve-status')
-    for command in ('status', 'defer', 'undefer', 'preview', 'execute', 'progress'):
+    for command in ('status', 'defer', 'undefer', 'preview', 'execute', 'progress', 'sweep-archives'):
         sub = subcommands.add_parser(command)
         sub.add_argument('--host', required=True, choices=('codex',))
+        if command == 'sweep-archives':
+            continue
         sub.add_argument('--id', required=command not in ('status', 'progress'))
         if command == 'status':
             sub.add_argument('--title')

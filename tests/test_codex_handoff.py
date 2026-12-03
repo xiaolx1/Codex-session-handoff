@@ -50,6 +50,14 @@ for line in sys.stdin:
         if not os.environ.get('STUB_IGNORE_PROJECT'):
             thread['projectId'] = request['params'].get('projectId')
         result = {'thread': thread}
+    elif request['method'] == 'turn/start':
+        if os.environ.get('STUB_TURN_FAIL'):
+            print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'error': {'code': -32601, 'message': 'unsupported'}}), flush=True)
+            continue
+        result = {'turn': {'id': 'turn-1'}}
+        print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)
+        print(json.dumps({'jsonrpc': '2.0', 'method': 'turn/completed', 'params': {'threadId': request['params']['threadId']}}), flush=True)
+        continue
     elif request['method'] == 'thread/queue/list' and os.environ.get('STUB_RETAIN_ON_ERROR'):
         queued = [json.loads(row)['queue'] for row in trace.read_text(encoding='utf-8').splitlines() if '"queue":' in row]
         result = {'data': [{'id': 'existing-item', 'input': [{'type': 'text', 'text': queued[-1][3]}]}]} if queued else {'data': []}
@@ -154,7 +162,8 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(len(re.findall(r'^## [1-6]\. ', replies[5]['structuredContent']['handoff_markdown'], re.M)), 6)
         created = replies[6]['structuredContent']
         self.assertTrue(created['queued'], created)
-        self.assertFalse(created['delivery_confirmed'])
+        self.assertTrue(created['delivery_confirmed'])
+        self.assertTrue(created['turn_completed'])
         self.assertIn('将自动归档', created['archive_message'])
         self.assertEqual(created['url'], 'codex://threads/new-thread')
         trace = [json.loads(line) for line in self.trace.read_text(encoding='utf-8').splitlines()]
@@ -166,24 +175,26 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(trace[3]['params'], {'threadId': 'new-thread', 'name': '项目 V4'})
         self.assertEqual(trace[4]['method'], 'thread/settings/update')
         self.assertEqual(trace[4]['params'], {'threadId': 'new-thread', 'model': 'gpt-6.2-sol', 'effort': 'medium'})
-        queued = trace[-1]['queue']
-        self.assertEqual(queued[:2], ['--thread', 'new-thread'])
-        self.assertEqual(queued[-1], '--resume')
-        self.assertNotIn('private-value', queued[3])
-        self.assertNotIn('super-secret', queued[3])
-        self.assertLessEqual(len(queued[3]), 2000)
+        self.assertEqual(trace[5]['method'], 'turn/start')
+        self.assertEqual(trace[5]['params']['threadId'], 'new-thread')
+        self.assertEqual(trace[5]['params']['effort'], 'low')
+        self.assertFalse(any('queue' in row for row in trace))
+        prompt = trace[5]['params']['input'][0]['text']
+        self.assertNotIn('private-value', prompt)
+        self.assertNotIn('super-secret', prompt)
+        self.assertLessEqual(len(prompt), 2000)
         path = Path(created['handoff_path'])
-        self.assertIn(str(path), queued[3])
+        self.assertIn(str(path), prompt)
         actual = path.read_text(encoding='utf-8')
         self.assertIn('需求 0', actual)
         self.assertIn('Bearer [REDACTED]', actual)
-        self.assertNotIn('需求 0', queued[3])
+        self.assertNotIn('需求 0', prompt)
         with patch.object(os, 'environ', {**os.environ, 'CODEX_HOME': str(self.directory)}):
             self.assertEqual(codex.handoff_store().resolve('new-thread'), created['task_id'])
         self.assertEqual(self.db.read_bytes(), original)
 
     def test_queue_failure_preserves_created_id(self):
-        env = dict(self.environment, STUB_QUEUE_FAIL='1')
+        env = dict(self.environment, STUB_TURN_FAIL='1', STUB_QUEUE_FAIL='1')
         request = ('tools/call', {'name': 'handoff_execute', 'arguments': {'thread_id': 'source'}})
         result = self.mcp([request], env=env)[0]
         self.assertTrue(result['isError'])
@@ -251,10 +262,13 @@ class CodexTests(unittest.TestCase):
         actual = Path(result['handoff_path']).read_text(encoding='utf-8')
         self.assertIn(body.splitlines()[0], actual)
         self.assertIn('保留尾部验收要求', actual)
-        queued = json.loads(self.trace.read_text(encoding='utf-8').splitlines()[-1])['queue'][3]
-        self.assertIn(result['handoff_path'], queued)
-        self.assertLess(len(queued), 2000)
-        self.assertIn('请先用 5 行以内简明确认', queued)
+        turn = next(row for row in map(json.loads, self.trace.read_text(encoding='utf-8').splitlines())
+                    if row.get('method') == 'turn/start')
+        prompt = turn['params']['input'][0]['text']
+        self.assertIn(result['handoff_path'], prompt)
+        self.assertLess(len(prompt), 2000)
+        self.assertIn('请先用 5 行以内简明确认', prompt)
+        self.assertIn('首轮不要调用任何工具', prompt)
         self.rollout.write_text(json.dumps({'type': 'event_msg', 'payload': {'type': 'agent_message', 'message': '字' * 9000}}), encoding='utf-8')
         self.assertLess(len(codex.read_rollout(self.rollout)['turns'][0]['text']), 3100)
 
@@ -286,6 +300,7 @@ class CodexTests(unittest.TestCase):
         ignored = self.mcp([request], env=dict(self.environment, STUB_IGNORE_PROJECT='1'))[0]['structuredContent']
         self.assertEqual(ignored['threadId'], 'new-thread')
         self.assertFalse(ignored['queued'])
+        self.assertNotIn('"turn/start"', self.trace.read_text(encoding='utf-8'))
         self.assertNotIn('"queue"', self.trace.read_text(encoding='utf-8'))
 
 
@@ -315,10 +330,13 @@ class CodexTests(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as connection, connection:
             connection.execute("INSERT INTO threads (id,cwd,rollout_path,project_id,archived) VALUES (?,?,?,?,?)",
                                ('new-thread', r'C:\Project', str(target_log), 'project', 0))
-        self.assertNotIn('url', progress())
-        queue_args = next(entry['queue'] for entry in map(json.loads, self.trace.read_text(encoding='utf-8').splitlines())
-                          if 'queue' in entry)
-        prompt = queue_args[queue_args.index('--message') + 1]
+        pending = progress()
+        self.assertEqual(pending['url'], 'codex://threads/new-thread')
+        self.assertFalse(pending['ready'])
+        self.assertFalse(pending['archived'])
+        turn = next(entry for entry in map(json.loads, self.trace.read_text(encoding='utf-8').splitlines())
+                    if entry.get('method') == 'turn/start')
+        prompt = turn['params']['input'][0]['text']
         def write_target(*events):
             target_log.write_text(''.join(json.dumps({'type': 'event_msg', 'payload': event}) + '\n'
                                           for event in events), encoding='utf-8')
@@ -326,7 +344,10 @@ class CodexTests(unittest.TestCase):
         write_target(user)
         self.assertIn('首轮', progress()['message'])
         write_target(user, {'type': 'turn_aborted'})
-        self.assertNotIn('url', progress())
+        interrupted = progress()
+        self.assertEqual(interrupted['url'], 'codex://threads/new-thread')
+        self.assertFalse(interrupted['ready'])
+        self.assertFalse(interrupted['archived'])
         write_target(user, {'type': 'task_complete'})
         self.assertIn('等待原会话归档', progress()['message'])
         with closing(sqlite3.connect(self.db)) as connection, connection:
@@ -348,13 +369,14 @@ class CodexTests(unittest.TestCase):
             connection.execute("UPDATE threads SET archived=1 WHERE id='source'")
         result = progress()
         self.assertTrue(result['ready'])
+        self.assertTrue(result['archived'])
         self.assertTrue(result['project_confirmed'])
         self.assertTrue(result['sidebar_confirmed'])
         with patch.dict(os.environ, {'CODEX_HOME': str(self.directory)}), \
              patch.object(codex, 'sidebar_confirmation', return_value=(False, '原项目测试')):
             hidden = codex.handoff_progress('source')
             self.assertFalse(hidden['ready'])
-            self.assertNotIn('url', hidden)
+            self.assertEqual(hidden['url'], 'codex://threads/new-thread')
             self.assertIn('原项目测试', hidden['message'])
 
         self.assertEqual(result['url'], 'codex://threads/new-thread')
@@ -374,11 +396,11 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(second['title'], first['title'])
         trace = [json.loads(line) for line in self.trace.read_text(encoding='utf-8').splitlines()]
         self.assertEqual(sum(row.get('method') == 'thread/start' for row in trace), 1)
-        self.assertEqual(sum('queue' in row for row in trace), 1)
+        self.assertEqual(sum(row.get('method') == 'turn/start' for row in trace), 1)
 
     def test_reconciles_queue_error_after_codex_already_accepted_item(self):
         request = ('tools/call', {'name': 'handoff_execute', 'arguments': {'thread_id': 'source'}})
-        env = dict(self.environment, STUB_QUEUE_FAIL='1', STUB_RETAIN_ON_ERROR='1')
+        env = dict(self.environment, STUB_TURN_FAIL='1', STUB_QUEUE_FAIL='1', STUB_RETAIN_ON_ERROR='1')
         reply = self.mcp([request], env=env)[0]
         self.assertFalse(reply['isError'])
         self.assertTrue(reply['structuredContent']['queued'])
@@ -413,7 +435,7 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(repeated['threadId'], 'new-thread')
         trace = [json.loads(line) for line in self.trace.read_text(encoding='utf-8').splitlines()]
         self.assertEqual(sum(row.get('method') == 'thread/start' for row in trace), 1)
-        self.assertEqual(sum('queue' in row for row in trace), 1)
+        self.assertEqual(sum(row.get('method') == 'turn/start' for row in trace), 1)
 
     def test_delivery_fallback_starts_only_the_matching_queued_item(self):
         target, project, cwd = 'target', 'project', r'C:\Project'
@@ -475,3 +497,62 @@ class CodexTests(unittest.TestCase):
         self.assertTrue(turns[0]['text'].endswith('尾部硬约束'))
         self.assertEqual(turns[1]['text'], '用户新要求')
         self.assertEqual(turns[2]['text'], '确认')
+
+    def test_deleted_or_archived_target_receipt_starts_fresh_handoff(self):
+        with patch.dict(os.environ, {'CODEX_HOME': str(self.directory)}):
+            source = {'id': 'source', 'cwd': r'C:\Project'}
+            receipt = {'source': 'source', 'target': 'missing-target', 'project': 'project',
+                       'cwd': r'C:\Project', 'title': '项目 V4', 'queued': True}
+            codex.save_delivery_receipt(receipt)
+            self.assertIsNotNone(codex.read_delivery_receipt(source))
+            old = time.time() - 60
+            os.utime(codex.delivery_receipt_path('source'), (old, old))
+            self.assertIsNone(codex.read_delivery_receipt(source))
+            codex.save_delivery_receipt({**receipt, 'target': 'archived'})
+            self.assertIsNone(codex.read_delivery_receipt(source))
+            codex.save_delivery_receipt({**receipt, 'target': 'sibling'})
+            loaded = codex.read_delivery_receipt(source)
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded['target'], 'sibling')
+
+    def test_writer_lock_uses_ui_archive_and_falls_back_to_deferred_sweep(self):
+        with closing(sqlite3.connect(self.db)) as connection, connection:
+            connection.execute('CREATE TABLE projects (id TEXT, name TEXT)')
+            connection.execute("INSERT INTO projects VALUES ('project', '测试项目')")
+        with patch.dict(os.environ, {'CODEX_HOME': str(self.directory), 'CODEX_HANDOFF_SIDEBAR_PROBE': 'fake-overlay.exe'}), \
+             patch.object(codex.time, 'sleep'), \
+             patch.object(codex, 'handoff_project_confirmed', return_value=True), \
+             patch.object(codex, 'delivered_to_thread', return_value=True), \
+             patch.object(codex, 'sidebar_confirmation', return_value=(True, '测试项目')), \
+             patch.object(codex, 'locate_codex', return_value='stub'), patch.object(codex, 'AppServer') as app:
+            receipt = {'source': 'source', 'target': 'sibling', 'project': 'project',
+                       'cwd': r'C:\Project', 'title': '项目 V4', 'queued': True, 'digest': 'digest'}
+            codex.save_delivery_receipt(receipt)
+
+            def fail_writer_lock(method, *args, **kwargs):
+                if method == 'thread/archive':
+                    raise RuntimeError('app-server 请求失败: thread source already has an active writer')
+                return {}
+
+            app.return_value.send.side_effect = fail_writer_lock
+
+            def fake_ui_archive(cmd, **kwargs):
+                with closing(sqlite3.connect(self.db)) as conn, conn:
+                    conn.execute("UPDATE threads SET archived = 1 WHERE id = 'source'")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch.object(codex.subprocess, 'run', side_effect=fake_ui_archive) as runner:
+                self.assertTrue(codex.archive_after_delivery('source', 'sibling', 'project', r'C:\Project', 'digest', wait=True))
+                runner.assert_called_once()
+            self.assertEqual(codex.read_delivery_receipt({'id': 'source', 'cwd': r'C:\Project'})['archive_state'], 'archived')
+
+            # Reset and verify fallback to deferred_writer_lock + sweep.
+            with closing(sqlite3.connect(self.db)) as conn, conn:
+                conn.execute("UPDATE threads SET archived = 0 WHERE id = 'source'")
+            codex.save_delivery_receipt(receipt)
+            with patch.object(codex, 'ui_archive_source', return_value=False):
+                self.assertFalse(codex.archive_after_delivery('source', 'sibling', 'project', r'C:\Project', 'digest', wait=True))
+            self.assertEqual(codex.read_delivery_receipt({'id': 'source', 'cwd': r'C:\Project'})['archive_state'], 'deferred_writer_lock')
+            self.assertTrue(codex.handoff_progress('source')['archive_deferred'])
+            app.return_value.send.side_effect = lambda method, *args, **kwargs: {}
+            self.assertEqual(codex.sweep_deferred_archives(), {'archived': ['source'], 'deferred': []})
