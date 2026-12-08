@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 from shared.handoff_core import render_handoff_markdown, takeover_instruction
-from shared.health_monitor import HealthMonitor
+from shared.health_monitor import HealthMonitor, _downsample_trend
 
 
 def codex(total, cached=0):
@@ -194,3 +194,41 @@ class HealthMonitorTests(unittest.TestCase):
         self.monitor.defer_handoff(self.path, 'codex', enabled=False)
         self.assertEqual(self.status()['state'], 'green')
         self.assertFalse(self.status()['manual_pending'])
+
+    def test_trend_preserves_latest_reading_with_many_compactions(self):
+        trend, marks = _downsample_trend(list(range(100)), list(range(1, 99)))
+        self.assertEqual((len(trend), trend[0], trend[-1]), (64, 0, 99))
+        self.assertTrue(all(0 <= index < len(trend) for index in marks))
+
+    def test_rich_breakdown_and_trend_with_compaction_markers(self):
+        self.append(
+            {'type': 'session_meta', 'payload': {'base_instructions': {'text': 'S' * 4000}}},
+            {'type': 'turn_context', 'payload': {'model': 'gpt-6.2-astra', 'effort': 'high'}},
+            {'type': 'event_msg', 'payload': {'type': 'task_started'}},
+            {'type': 'response_item', 'payload': {'type': 'message', 'role': 'developer', 'content': 'skill instructions ' + 'K' * 3000}},
+            {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': 'U' * 5000}},
+            {'type': 'response_item', 'payload': {'type': 'function_call', 'call_id': 'c1', 'namespace': 'mcp_demo', 'name': 'query', 'arguments': '{}'}},
+            {'type': 'response_item', 'payload': {'type': 'function_call_output', 'call_id': 'c1', 'output': 'M' * 2000}},
+            {'type': 'event_msg', 'payload': {'type': 'item_completed'}},
+            codex(180000, 150000),
+            {'type': 'event_msg', 'payload': {'type': 'context_compacted', 'message': 'summary'}},
+            {'type': 'event_msg', 'payload': {'type': 'task_started'}},
+            {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': 'A' * 6000}},
+            {'type': 'response_item', 'payload': {'type': 'custom_tool_call_output', 'output': 'T' * 12000}},
+            {'type': 'event_msg', 'payload': {'type': 'item_completed'}},
+            codex(60000, 54000),
+            codex(90000, 81000),
+        )
+        data = self.status()
+        self.assertEqual(data['model'], 'gpt-6.2-astra')
+        self.assertEqual(data['reasoning_effort'], 'high')
+        self.assertEqual(data['turn_count'], 2)
+        self.assertEqual(data['step_count'], 2)
+        self.assertEqual(data['request_count'], 3)
+        self.assertEqual(data['context_trend'], [180000, 60000, 90000])
+        self.assertEqual(data['compaction_markers'], [1])
+        keys = {item['key'] for item in data['context_breakdown']}
+        # Post-compaction retains base system & skills plus new messages/tools/summary; old MCP dropped.
+        self.assertTrue({'builtin_tools', 'messages', 'system_prompt', 'skills_plugins', 'compaction_summary'}.issubset(keys))
+        self.assertNotIn('mcp_tools', keys)
+        self.assertEqual(data['context_breakdown'][0]['key'], 'builtin_tools')

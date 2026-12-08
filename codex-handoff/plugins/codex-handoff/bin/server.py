@@ -74,6 +74,8 @@ def list_threads():
             'originator': row.get('originator'),
             'source': row.get('source'),
             'approval_mode': row.get('approval_mode'),
+            'model': row.get('model'),
+            'reasoning_effort': row.get('reasoning_effort'),
             'updated_at': row.get('updated_at'),
         })
     return sorted(threads, key=lambda row: row.get('updated_at') or 0, reverse=True)

@@ -7,6 +7,60 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 
+BREAKDOWN_META = (
+    ('messages', '对话消息'),
+    ('builtin_tools', '内置工具'),
+    ('system_prompt', '系统提示词'),
+    ('skills_plugins', '技能与插件'),
+    ('subagents', '子代理'),
+    ('mcp_tools', 'MCP 工具'),
+    ('compaction_summary', '压缩摘要'),
+)
+
+
+def _fresh_buckets():
+    return {key: 0 for key, _ in BREAKDOWN_META}
+
+
+def _downsample_trend(points, compaction_indices, limit=64):
+    total = len(points)
+    if total == 0:
+        return [], []
+    if total <= limit:
+        markers = sorted({idx for idx in compaction_indices if 0 <= idx < total})
+        return list(points), markers
+    keep = {0, total - 1}
+    for idx in compaction_indices:
+        if 0 <= idx < total:
+            keep.add(idx)
+            if idx > 0:
+                keep.add(idx - 1)
+    step = (total - 1) / (limit - 1)
+    for slot in range(limit):
+        keep.add(min(total - 1, round(slot * step)))
+    ordered = sorted(keep)
+    if len(ordered) > limit:
+        # Preserve compaction boundaries and endpoints first, then evenly thin the rest.
+        pinned = {0, total - 1} | {idx for idx in compaction_indices if 0 <= idx < total}
+        others = [idx for idx in ordered if idx not in pinned]
+        slots = max(0, limit - len(pinned))
+        if slots == 0:
+            interior = sorted(pinned - {0, total - 1})
+            ordered = [0, *interior[-(limit - 2):], total - 1] if limit > 2 else [0, total - 1]
+        else:
+            picked = {others[min(len(others) - 1, round(i * (len(others) - 1) / max(1, slots - 1)))]
+                      for i in range(slots)} if others else set()
+            ordered = sorted(pinned | picked)
+    sampled = [points[idx] for idx in ordered]
+    marker_set = set()
+    for idx in compaction_indices:
+        if 0 <= idx < total:
+            # Map each compaction index to the nearest sampled slot.
+            pos = min(range(len(ordered)), key=lambda i: abs(ordered[i] - idx))
+            marker_set.add(pos)
+    return sampled, sorted(marker_set)
+
+
 @dataclass
 class LogState:
     byte_offset: int = 0
@@ -27,7 +81,18 @@ class LogState:
     count_incomplete: bool = False
     last_usage_key: tuple | None = None
     model: str | None = None
+    reasoning_effort: str | None = None
     pending_recorded: bool = False
+    turn_count: int = 0
+    step_count: int = 0
+    request_count: int = 0
+    trend_points: list = field(default_factory=list)
+    compaction_indices: list = field(default_factory=list)
+    pending_compaction_marker: bool = False
+    base_system_chars: int = 0
+    base_skills_chars: int = 0
+    active_buckets: dict = field(default_factory=_fresh_buckets)
+    call_categories: dict = field(default_factory=dict)
 
 
 def integer(value):
@@ -94,6 +159,26 @@ class HealthMonitor:
                 state.model_context_window = 0
                 state.last_usage_key = None
             state.model = model
+        effort = row.get('effort') or payload.get('effort') or payload.get('reasoning_effort')
+        if isinstance(effort, str) and effort:
+            state.reasoning_effort = effort
+        if endpoint == 'codex':
+            if kind == 'session_meta':
+                base = (payload.get('base_instructions') or {}).get('text') if isinstance(payload.get('base_instructions'), dict) else ''
+                if isinstance(base, str) and base:
+                    state.base_system_chars = max(state.base_system_chars, len(base))
+            elif kind == 'event_msg':
+                if payload_type == 'task_started':
+                    state.turn_count += 1
+                elif payload_type == 'item_completed':
+                    state.step_count += 1
+            elif kind == 'response_item':
+                self._consume_codex_item(state, payload)
+        elif endpoint == 'agy':
+            if kind == 'user_input':
+                state.turn_count += 1
+            elif kind == 'planner_response':
+                state.step_count += 1
         if reported is not None and str(reported.get('status', '')).lower() not in (
                 'failed', 'failure', 'started', 'running', 'cancelled', 'canceled', 'error'):
             operation = reported.get('compaction_id') or reported.get('operation_id') or reported.get('id')
@@ -105,6 +190,11 @@ class HealthMonitor:
                 state.compaction_count += 1
                 state.in_compaction_burst = state.awaiting_post_compaction = True
                 state.post_compaction_input_tokens = None
+                state.pending_compaction_marker = True
+                state.active_buckets = _fresh_buckets()
+                state.call_categories.clear()
+                summary_text = reported.get('message') or reported.get('summary') or ''
+                state.active_buckets['compaction_summary'] = (len(summary_text) if isinstance(summary_text, str) else 0) + 2000
         total_usage = None
         if endpoint == 'codex' and kind == 'event_msg' and payload.get('type') == 'token_count':
             info = payload.get('info')
@@ -130,6 +220,11 @@ class HealthMonitor:
         if window:
             state.model_context_window = window
         state.current_input_tokens = total
+        state.request_count += 1
+        if state.pending_compaction_marker:
+            state.compaction_indices.append(len(state.trend_points))
+            state.pending_compaction_marker = False
+        state.trend_points.append(total)
         if state.awaiting_post_compaction:
             state.post_compaction_input_tokens = total
             state.awaiting_post_compaction = state.in_compaction_burst = False
@@ -141,6 +236,60 @@ class HealthMonitor:
                 uncached_input=uncached, cache_hit_pct=round(100 * cached / total, 1)))
         else:
             state.recent_cache_rounds.append(None)
+
+    @staticmethod
+    def _item_size(payload):
+        try:
+            return len(json.dumps(payload, ensure_ascii=False))
+        except (TypeError, ValueError):
+            return 0
+
+    def _consume_codex_item(self, state, payload):
+        item_type = str(payload.get('type', '')).lower()
+        if item_type == 'message':
+            role = str(payload.get('role', '')).lower()
+            content = payload.get('content')
+            text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+            size = len(text)
+            if not size:
+                return
+            if role in ('user', 'assistant'):
+                if '<skills_instructions>' in text or '<plugins' in text:
+                    state.base_skills_chars = max(state.base_skills_chars, size)
+                elif '<environment_context>' in text or '<permissions instructions>' in text:
+                    state.active_buckets['system_prompt'] += size
+                else:
+                    state.active_buckets['messages'] += size
+            elif role in ('developer', 'system'):
+                lowered = text.lower()
+                if 'skill' in lowered or 'plugin' in lowered or 'mcp' in lowered:
+                    state.base_skills_chars = max(state.base_skills_chars, size)
+                else:
+                    state.active_buckets['system_prompt'] += size
+        elif item_type == 'additional_tools':
+            state.base_skills_chars = max(state.base_skills_chars, self._item_size(payload))
+        elif item_type in ('custom_tool_call', 'custom_tool_call_output',
+                           'local_shell_call', 'local_shell_call_output', 'web_search_call'):
+            state.active_buckets['builtin_tools'] += self._item_size(payload)
+        elif item_type == 'function_call':
+            ns = str(payload.get('namespace') or '')
+            name = str(payload.get('name') or '')
+            call_id = payload.get('call_id')
+            if name in ('spawn_agent', 'send_input', 'wait', 'close_agent') or (ns == 'codex_app' and name == 'create_thread'):
+                bucket = 'subagents'
+            elif ns.startswith('mcp') or name.startswith('mcp__') or (ns and ns != 'codex_app'):
+                bucket = 'mcp_tools'
+            else:
+                bucket = 'builtin_tools'
+            if isinstance(call_id, str) and call_id:
+                state.call_categories[call_id] = bucket
+                if len(state.call_categories) > 512:
+                    state.call_categories.clear()
+            state.active_buckets[bucket] += self._item_size(payload)
+        elif item_type == 'function_call_output':
+            call_id = payload.get('call_id')
+            bucket = state.call_categories.get(call_id, 'builtin_tools') if isinstance(call_id, str) else 'builtin_tools'
+            state.active_buckets[bucket] += self._item_size(payload)
 
     def scan(self, path, endpoint):
         key = (endpoint, os.path.normcase(str(Path(path).resolve()))) if path else None
@@ -262,6 +411,8 @@ class HealthMonitor:
         if rounds:
             averages['cache_hit_pct'] = round(100 * sum(r['cached_input'] for r in rounds)
                                                / sum(r['total_input'] for r in rounds), 1)
+        breakdown = self._estimated_breakdown(state)
+        trend, markers = _downsample_trend(state.trend_points, state.compaction_indices)
         return dict(state=lamp, context_state=water, handoff_pending=pending, manual_pending=manual,
                     compression_state=compression_state,
                     context_ratio=ratio if water != 'gray' else None, reasons=reasons, trigger_type=trigger,
@@ -271,4 +422,30 @@ class HealthMonitor:
                     model_context_window=state.model_context_window, recent_cache_rounds=rounds,
                     cache_averages=averages, yellow_once_active=water == 'yellow' and active,
                     yellow_already_notified=water == 'yellow' and notified,
-                    orange_once_active=water == 'orange' and active)
+                    orange_once_active=water == 'orange' and active,
+                    model=state.model, reasoning_effort=state.reasoning_effort,
+                    turn_count=state.turn_count, step_count=state.step_count, request_count=state.request_count,
+                    context_breakdown=breakdown, context_trend=trend, compaction_markers=markers)
+
+    @staticmethod
+    def _estimated_breakdown(state):
+        total_tokens = state.current_input_tokens or 0
+        if not total_tokens:
+            return []
+        weights = dict(state.active_buckets)
+        weights['system_prompt'] = weights.get('system_prompt', 0) + state.base_system_chars
+        weights['skills_plugins'] = weights.get('skills_plugins', 0) + state.base_skills_chars
+        total_chars = sum(weights.values())
+        if not total_chars:
+            return []
+        window = state.model_context_window or total_tokens
+        items = []
+        for key, label in BREAKDOWN_META:
+            chars = weights.get(key, 0)
+            if chars <= 0:
+                continue
+            tokens = max(1, round(total_tokens * chars / total_chars))
+            pct = round(100 * tokens / window, 1) if window else 0.0
+            items.append({'key': key, 'label': label, 'tokens': tokens, 'pct': pct})
+        items.sort(key=lambda item: item['tokens'], reverse=True)
+        return items

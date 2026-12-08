@@ -46,8 +46,12 @@ def status(host, title='', session_id=None, *, defer=None):
     current = data['current']
     cwd = current['cwd']
     shown_title = current['display_title']
+    health = dict(data['health'])
+    for field in ('model', 'reasoning_effort'):
+        if not health.get(field) and current.get(field):
+            health[field] = current[field]
     return dict(ok=True, id=current['id'], title=shown_title,
-                cwd=cwd, next_title=data['next_title'], resolution=resolution, health=data['health'],
+                cwd=cwd, next_title=data['next_title'], resolution=resolution, health=health,
                 can_execute=resolution != 'recent', delivery=data.get('delivery'))
 
 
