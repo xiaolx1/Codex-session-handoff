@@ -75,14 +75,57 @@ class OverlayBridgeTests(unittest.TestCase):
         self.assertEqual(data['health']['state'], 'green')
         self.assertEqual(data['health']['current_input_tokens'], 160000)
         self.assertTrue(data['can_execute'])
-        unknown = self.cli('status', '--host', 'codex', '--title', 'ambiguous')
-        self.assertEqual(unknown['resolution'], 'recent')
-        self.assertFalse(unknown['can_execute'])
+        self.assertTrue(data['source_confirmed'])
+        self.assertTrue(data['source_token'])
 
-    def test_duplicate_and_partial_names_do_not_identify_source(self):
-        rows = [{'title': 'Same thread'}, {'title': 'Same thread'}]
-        self.assertIsNone(bridge.match_title('Same thread', rows, 'title'))
-        self.assertIsNone(bridge.match_title('Same', rows[:1], 'title'))
+    def test_ambiguous_or_missing_title_requires_selection(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("INSERT INTO threads SELECT 'other', name, title, 'D:\\Other', rollout_path, source, "
+                       "originator, archived, 5 FROM threads WHERE id = 'source'")
+        for hint in ('项目 V1 — Codex', '项目 V', 'Codex', '', '未匹配', '项目 V3 的记录'):
+            with self.subTest(title=hint):
+                result = self.cli('status', '--host', 'codex', '--title', hint)
+                self.assertIsNone(result['id'])
+                self.assertFalse(result['source_confirmed'])
+                self.assertFalse(result['can_execute'])
+                self.assertEqual(result['resolution'], 'choose')
+                self.assertEqual(result['health']['compression_state'], 'gray')
+                candidates = {row['id'] for row in result['candidates']}
+                self.assertNotIn('cli', candidates)
+                self.assertIn('source', candidates)
+                self.assertIn('other', candidates)
+                if hint.startswith('项目 V1'):
+                    self.assertEqual({'source', 'other'}, candidates)
+        chosen = self.cli('status', '--host', 'codex', '--id', 'source')
+        self.assertEqual(chosen['cwd'], str(self.root))
+        self.assertEqual(chosen['resolution'], 'id')
+        self.assertTrue(chosen['source_confirmed'])
+        self.assertTrue(chosen['source_token'])
+
+    def test_stale_host_or_project_denies_execution(self):
+        token = self.cli('status', '--host', 'codex', '--title', '项目 V1')['source_token']
+        args = ['execute', '--host', 'codex', '--id', 'source', '--source-token', token]
+        for case in ('wrong_window', 'duplicate_title', 'moved_source'):
+            with self.subTest(case=case):
+                if case != 'wrong_window':
+                    with closing(sqlite3.connect(self.db)) as db, db:
+                        if case == 'duplicate_title':
+                            db.execute("UPDATE threads SET name = '项目 V1' WHERE id = 'sibling'")
+                        else:
+                            db.execute("UPDATE threads SET name = '项目 V3' WHERE id = 'sibling'")
+                            db.execute("UPDATE threads SET cwd = 'D:\\Other' WHERE id = 'source'")
+                host_title = '项目 V3' if case == 'wrong_window' else '项目 V1'
+                task = subprocess.run([sys.executable, '-B', str(BRIDGE), *args, '--host-title', host_title],
+                                      env=self.env, capture_output=True, encoding='utf-8', timeout=20)
+                self.assertFalse(json.loads(task.stdout)['ok'])
+                self.assertFalse(self.trace.exists())
+
+    def test_retry_only_never_starts_a_new_handoff(self):
+        task = subprocess.run([sys.executable, '-B', str(BRIDGE), 'execute', '--host', 'codex',
+                               '--id', 'source', '--retry-only'], env=self.env, capture_output=True,
+                              encoding='utf-8', timeout=20)
+        self.assertFalse(json.loads(task.stdout)['ok'])
+        self.assertFalse(self.trace.exists())
 
     def test_preview_modes(self):
         phase = self.cli('preview', '--host', 'codex', '--id', 'source', '--trigger-type', 'phase_close')
@@ -95,7 +138,9 @@ class OverlayBridgeTests(unittest.TestCase):
 
     def test_codex_execute(self):
         original = self.db.read_bytes()
-        data = self.cli('execute', '--host', 'codex', '--id', 'source', '--target-title', '项目 V4')
+        status = self.cli('status', '--host', 'codex', '--title', '项目 V1')
+        data = self.cli('execute', '--host', 'codex', '--id', status['id'], '--target-title', '项目 V4',
+                        '--source-token', status['source_token'], '--host-title', '项目 V1')
         self.assertEqual((data['mode'], data['id'], data['url']), ('created', 'new-thread', 'codex://threads/new-thread'))
         self.assertTrue(data['queued'])
         trace = [json.loads(line) for line in self.trace.read_text(encoding='utf-8').splitlines()]
@@ -107,7 +152,11 @@ class OverlayBridgeTests(unittest.TestCase):
         prompt = turn['params']['input'][0]['text']
         self.assertIn('首轮不要调用任何工具', prompt)
         self.assertIn('请先用 5 行以内', prompt)
+        self.assertIn('等待用户下一步指令', prompt)
+        self.assertIn('不要执行项目排查、测试或修改命令', prompt)
         self.assertIn(data['handoff_path'], prompt)
+        self.assertIn('接手摘要', prompt)
+        self.assertIn('验收完成，接着核验配置', prompt)
         self.assertTrue(data['delivery_confirmed'])
         self.assertTrue(Path(data['handoff_path']).is_file())
         self.assertEqual(self.db.read_bytes(), original)

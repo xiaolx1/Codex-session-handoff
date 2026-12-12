@@ -53,7 +53,8 @@ class CoreTests(unittest.TestCase):
                 self.assertNotIn(item, actual)
             self.assertEqual(re.findall(r'^## [1-6]\. (.+)$', actual, re.M), list(HEADINGS))
             self.assertEqual(len(list(store.path(first).parent.joinpath('history').glob('*.md'))), 1)
-            self.assertNotIn('新增一条验收', saved_again['handoff_prompt'])
+            self.assertIn('新增一条验收', saved_again['handoff_prompt'])
+            self.assertEqual(store.resolve('pasted-chat', saved_again['handoff_prompt']), first)
 
     def test_workspace(self):
         with tempfile.TemporaryDirectory() as directory:

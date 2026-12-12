@@ -9,6 +9,7 @@ node_modules/
 .DS_Store
 Thumbs.db
 /codex-handoff/plugins/codex-handoff/bin/shared/
+/codex-handoff/plugins/codex-handoff/bin/SessionHandoff-Overlay.exe
 /overlay/*.exe
 /overlay/*.log
 

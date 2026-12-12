@@ -547,8 +547,17 @@ internal sealed class HoverCard : HandoffCard
     internal void UpdateSnapshot(Dictionary<string, object> data)
     {
         snapshot = data;
-        go.Visible = OverlayAppearance.Text(snapshot, "can_execute") == "True";
-        go.Text = go.AccessibleName = OverlayAppearance.Map(snapshot, "delivery") == null ? "交接" : "查看";
+        bool choose = OverlayAppearance.Text(snapshot, "resolution") == "choose";
+        go.Visible = choose || OverlayAppearance.Text(snapshot, "can_execute") == "True";
+        go.Text = go.AccessibleName = choose ? "选择" : OverlayAppearance.Map(snapshot, "delivery") == null ? "交接" : "查看";
+        if (choose)
+        {
+            Arrange(go, 290, 12, 54, 26);
+            cardHeight = 68;
+            Place(AnchorDock, HoverWidth, cardHeight, CardScale, 14);
+            Invalidate();
+            return;
+        }
         int rows = BreakdownRowCount();
         int breakdownBottom = 146 + 48 + rows * 19;
         int trendBottom = breakdownBottom + 8 + 68;
@@ -611,6 +620,14 @@ internal sealed class HoverCard : HandoffCard
         Dictionary<string, object> cache = OverlayAppearance.Map(health, "cache_averages");
         string state = OverlayAppearance.CompressionState(health);
 
+        if (OverlayAppearance.Text(snapshot, "resolution") == "choose")
+        {
+            OverlayAppearance.CardLabel(g, "请选择要交接的源会话", new RectangleF(16, 12, 264, 24),
+                                       14, OverlayAppearance.Ink, FontStyle.Bold);
+            OverlayAppearance.CardLabel(g, "当前标题无法唯一定位，请核对目录和会话编号。", new RectangleF(16, 39, 328, 18),
+                                       11, OverlayAppearance.CardMuted);
+            return;
+        }
         // 1. Classic Header: lamp + bold status title + neutral compaction pill + subtle model/turn subtitle
         OverlayAppearance.CardLamp(g, 21, 23, OverlayAppearance.CompressionLamp(health));
         OverlayAppearance.CardLabel(g, OverlayAppearance.StateTitle(state), new RectangleF(34, 12, 186, 22),

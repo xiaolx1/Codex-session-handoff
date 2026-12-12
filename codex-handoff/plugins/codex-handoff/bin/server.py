@@ -22,15 +22,20 @@ sys.path.insert(0, str(REPO if (REPO / 'shared/health_monitor.py').is_file() and
 from shared.handoff_core import compute_next_version_title, redact_secrets, render_handoff_markdown
 from shared.health_monitor import HealthMonitor
 from shared.handoff_core import prepare_delivery
-from shared.handoff_file import HandoffStore, is_handoff_opening
+from shared.handoff_file import HandoffStore, atomic_text, is_handoff_opening
+from shared.task_memory import build_memory, valid_document, evidence_digest
 from shared.mcp_stdio import StdioServer
+sys.path.insert(0, str(BIN))
+import source_cursor
 
 MONITOR = HealthMonitor.from_environment()
 
 URI = 'ui://session-handoff/panel.html'
-HANDOFF_MODEL = 'gpt-6.2-sol'
-HANDOFF_EFFORT = 'medium'
-SIDEBAR_GRACE_SECONDS = 15
+VERSION = '1.5.0'
+EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent')
+# The old overlay returned 0 for a matching open chat even when it was absent from the project.
+SIDEBAR_ROW_FOUND = 10
+ARCHIVE_RETRY_STATES = ('pending', 'deferred_writer_lock')
 
 
 def delivery_digest(text):
@@ -299,6 +304,12 @@ def source_status(arguments, meta, *, notify=False, threads=None, defer=False):
     source = next((row for row in threads if row['id'] == thread_id), None) if thread_id else next(iter(threads), None)
     if not source:
         raise ValueError('未找到可交接源线程')
+    if not thread_id and defer:
+        raise ValueError('请先选择要交接的源会话。')
+    source = dict(source)
+    source['source_token'] = source_token(source)
+    if arguments.get('source_token') and arguments['source_token'] != source['source_token']:
+        raise ValueError('原会话的项目或目录已经变化，请刷新并重新确认。')
     siblings = [row for row in threads if same_project(source, row)]
     title = compute_next_version_title(source['display_title'], [row['display_title'] for row in siblings])[0]
     receipt = read_delivery_receipt(source)
@@ -307,7 +318,8 @@ def source_status(arguments, meta, *, notify=False, threads=None, defer=False):
     if defer:
         MONITOR.defer_handoff(source['rollout_path'], 'codex', arguments.get('enabled', True))
     health = MONITOR.status(source['rollout_path'], 'codex', trigger_type=arguments.get('trigger_type'), notify=notify)
-    data = {'current': source, 'threads': siblings, 'recent_threads': threads[:50], 'next_title': title, 'health': health}
+    data = {'current': source, 'source_confirmed': bool(thread_id), 'threads': siblings,
+            'recent_threads': threads[:50], 'next_title': title, 'health': health}
     if receipt:
         target = receipt['target']
         data['delivery'] = {'title': title, 'url': f'codex://threads/{target}' if target else '',
@@ -315,27 +327,30 @@ def source_status(arguments, meta, *, notify=False, threads=None, defer=False):
     return data
 
 
-
 def handoff_store():
     return HandoffStore(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
 
 
-def preview(arguments, meta, data=None):
+def preview(arguments, meta, data=None, *, for_execution=False):
     data = data or source_status(arguments, meta)
     source = data['current']
     store = handoff_store()
     task_id = store.resolve(source['id'])
     handoff_path = store.path(task_id)
     previous = store.previous_sections(task_id)
+    checkpoint = source_cursor.capture(source['rollout_path'])
     rollout = read_rollout(source['rollout_path'], int(arguments.get('max_turns', 8)), health=data['health'])
     markdown, count = render_handoff_markdown(endpoint='Codex Desktop', current_title=source['display_title'],
         conversation_id=source['id'], next_title=arguments.get('target_title') or data['next_title'],
-        project_id=source.get('project_id') or '', workspace_path=source['cwd'],
+        project_id=desktop_project_id(source) or '无项目', workspace_path=source['cwd'],
         summary=rollout['summary'], turns=rollout['turns'], custom_note=arguments.get('custom_note', ''),
         trigger_type=arguments.get('trigger_type') or data['health']['trigger_type'],
         excluded_attempts=arguments.get('excluded_attempts', ''), health=data['health'], task_id=task_id,
         requirements=rollout['requirements'], previous=previous)
-    return {**data, 'context_usage': rollout['context_usage'], 'handoff_markdown': markdown, 'redacted_count': count,
+    if not for_execution:
+        markdown, _ = build_memory(markdown, arguments.get('target_title') or data['next_title'], previous=previous)
+    return {**data, 'source_checkpoint': checkpoint, 'context_usage': rollout['context_usage'],
+            'handoff_markdown': markdown, 'redacted_count': count,
             'task_id': task_id, 'handoff_path': str(handoff_path), 'handoff_exists': handoff_path.is_file()}
 
 
@@ -359,6 +374,11 @@ def desktop_project_settings():
     return settings
 
 
+def source_token(source):
+    identity = (source['id'], path_key(source['cwd']), source.get('project_id'), desktop_project_id(source))
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
 def desktop_project_id(source, settings=None):
     # Translate desktop sidebar assignments into native app-server project IDs.
     if settings is None:
@@ -369,7 +389,20 @@ def desktop_project_id(source, settings=None):
         return None
     membership = (settings.get('thread-project-assignments') or {}).get(thread_id)
     if not membership:
-        return source.get('project_id')
+        if source.get('project_id') or not source.get('cwd'):
+            return source.get('project_id')
+        # Some local desktop projects are inferred from an exact workspace root.
+        # Never pick the first project in a shared directory.
+        db = home / 'state_5.sqlite'
+        if db.is_file():
+            with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True, timeout=2)) as conn:
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_roots'").fetchone():
+                    roots = {key for key, path in conn.execute('SELECT project_id, path FROM project_roots')
+                             if path_key(path) == path_key(source['cwd'])}
+                    if len(roots) > 1:
+                        raise ValueError('多个项目共用此目录，请先在 Codex 侧栏明确指定源会话的项目。')
+                    return next(iter(roots), None)
+        return None
     if membership.get('projectKind') != 'local':
         raise ValueError('无法确认此会话在本机项目中的归属。')
     legacy_id = membership.get('projectId')
@@ -415,35 +448,73 @@ def handoff_project_confirmed(source, target, cwd, project):
         return False
 
 
-def sidebar_confirmation(receipt):
-    """Return the observed state of a named project's sidebar entry for the Windows overlay."""
-    probe = os.environ.get('CODEX_HANDOFF_SIDEBAR_PROBE') if os.name == 'nt' else None
-    if not receipt['project'] or not (probe or receipt.get('require_sidebar')):
-        return True, None
+def sidebar_probe():
+    if os.name != 'nt':
+        return None
+    configured = os.environ.get('CODEX_HANDOFF_SIDEBAR_PROBE')
+    if configured:
+        return configured
+    local_app_data = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData/Local')
+    executable = 'overlay/SessionHandoff-Overlay.exe'
+    candidates = (BIN / 'SessionHandoff-Overlay.exe', REPO / executable,
+                  local_app_data / 'CodexSessionHandoff/app' / executable)
+    return next((str(candidate) for candidate in candidates if candidate.is_file()), None)
+
+
+def project_chat_label(project_id, thread_id):
+    """Resolve a title for UI Automation only when it identifies one chat in one project."""
     db = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex') / 'state_5.sqlite'
     with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)) as conn:
-        project = conn.execute('SELECT name FROM projects WHERE id = ?', (receipt['project'],)).fetchone()
-        if not project:
-            return False, None
-        title = conn.execute('SELECT name FROM threads WHERE id = ?', (receipt['target'],)).fetchone()
-        if not title or not title[0]:
-            return False, project[0]
-        if conn.execute('SELECT count(*) FROM projects WHERE name = ?', project).fetchone()[0] != 1:
-            return False, project[0]
-        if conn.execute('SELECT count(*) FROM threads WHERE project_id = ? AND name = ? AND archived = 0',
-                        (receipt['project'], title[0])).fetchone()[0] != 1:
-            return False, project[0]
-    if not probe:
-        return False, project[0]
+        conn.row_factory = sqlite3.Row
+        project = conn.execute('SELECT name FROM projects WHERE id = ?', (project_id,)).fetchone()
+        if not project or not project['name']:
+            return None, None
+        name = project['name']
+        if conn.execute('SELECT count(*) FROM projects WHERE name = ?', (name,)).fetchone()[0] != 1:
+            return name, None
+        rows = [dict(row) for row in conn.execute(
+            'SELECT id, name, substr(title, 1, 60) AS title, project_id FROM threads WHERE archived = 0')]
+    selected = next((row for row in rows if row['id'] == thread_id), None)
+    if not selected:
+        return name, None
+    title = display_title(selected)
+    settings = desktop_project_settings()
     try:
-        result = subprocess.run([probe, '--verify-project-sidebar', project[0], title[0]],
+        matches = [row['id'] for row in rows if display_title(row) == title
+                   and desktop_project_id(row, settings) == project_id]
+    except ValueError:
+        return name, None
+    return name, title if matches == [thread_id] else None
+
+
+def sidebar_confirmation(receipt):
+    name = None
+    try:
+        probe = sidebar_probe()
+        if receipt['project']:
+            name, title = project_chat_label(receipt['project'], receipt['target'])
+            if not (probe and title):
+                return False, name
+            args = [probe, '--verify-project-sidebar', name, title]
+        else:
+            name = '最近'
+            rows = list_threads()
+            target = next((r for r in rows if r['id'] == receipt.get('target')), None)
+            if not probe or not target or desktop_project_id(target) is not None:
+                return False, name
+            title = target['display_title']
+            if sum(r['display_title'].casefold() == title.casefold() for r in rows) != 1:
+                return False, name
+            args = [probe, '--verify-recent-sidebar', title]
+        result = subprocess.run(args,
                                 timeout=8, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
-        return result.returncode == 0, project[0]
-    except (OSError, subprocess.SubprocessError):
-        return False, project[0]
+        return result.returncode == SIDEBAR_ROW_FOUND, name
+    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
+        return False, name
 
 
-def delivered_to_thread(thread_id, project_id, markdown=None, *, digest=None, cwd=None, completed=False):
+def delivered_to_thread(thread_id, project_id, markdown=None, *, digest=None, cwd=None, completed=False,
+                        turn_id=None, require_reply=False, after=0, failed=False):
     expected = digest if digest is not None else delivery_digest(markdown)
     home = Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex')))
     db = home / 'state_5.sqlite'
@@ -455,10 +526,13 @@ def delivered_to_thread(thread_id, project_id, markdown=None, *, digest=None, cw
         if cwd is not None and path_key(normalize_path(row[2])) != path_key(cwd):
             return False
         with Path(normalize_path(row[0])).open(encoding='utf-8') as stream:
-            # The submitted handoff is the first user prompt of a newly created thread.
+            if after:
+                stream.seek(after)
             matched = False
+            current = None
+            replied = False
             for index, line in enumerate(stream):
-                if index >= 128 and not matched:
+                if index >= 256 and not matched:
                     break
                 try:
                     record = json.loads(line)
@@ -467,11 +541,27 @@ def delivered_to_thread(thread_id, project_id, markdown=None, *, digest=None, cw
                 if not isinstance(record, dict) or not isinstance(record.get('payload'), dict):
                     continue
                 payload = record['payload']
-                if matched and record.get('type') == 'event_msg':
-                    if payload.get('type') == 'task_complete':
-                        return True
-                    if payload.get('type') == 'turn_aborted':
+                event = payload.get('type') if record.get('type') == 'event_msg' else ''
+                rid = payload.get('turn_id') or payload.get('turnId')
+                if event == 'task_started':
+                    current = rid
+                    if matched:
                         return False
+                if matched:
+                    if rid and current and rid != current:
+                        continue
+                    if event in ('turn_aborted', 'turn_failed'):
+                        return failed
+                    if event == 'task_complete':
+                        ok = (payload.get('status') in (None, 'completed', 'success')
+                              and not payload.get('error'))
+                        if require_reply:
+                            ok = ok and (replied or bool(str(payload.get('last_agent_message') or '').strip()))
+                        return (not ok) if failed else ok
+                    role, reply = native_message(record)
+                    if role == 'assistant' and isinstance(reply, str) and reply.strip():
+                        replied = True
+                    continue
                 item = payload.get('item')
                 if (record.get('type') == 'event_msg' and payload.get('type') == 'item_completed'
                         and isinstance(item, dict)
@@ -485,8 +575,11 @@ def delivered_to_thread(thread_id, project_id, markdown=None, *, digest=None, cw
                 else:
                     continue
                 if isinstance(body, str) and delivery_digest(body) == expected:
-                    if not completed:
+                    if turn_id and (rid or current) != turn_id:
+                        continue
+                    if not completed and not failed:
                         return True
+                    current = rid or current
                     matched = True
     except (OSError, UnicodeError, sqlite3.Error):
         pass
@@ -561,14 +654,15 @@ def receipt_target_live(target_id, receipt_path):
         return True
 
 
-def read_delivery_receipt(source):
+def read_delivery_receipt(source, *, expire=False):
     path = delivery_receipt_path(source['id'])
     try:
         receipt = json.loads(path.read_text(encoding='utf-8'))
         if (receipt['source'] == source['id'] and receipt['target'] != source['id']
                 and path_key(receipt['cwd']) == path_key(source['cwd'])):
             if receipt.get('target') and not receipt_target_live(receipt['target'], path):
-                path.unlink(missing_ok=True)
+                if expire:
+                    path.unlink(missing_ok=True)
                 return None
             return receipt
     except FileNotFoundError:
@@ -594,30 +688,50 @@ def handoff_progress(source_id, *, resume_archive=False):
             'title': receipt['title'], 'queued': bool(receipt.get('queued')), 'ready': False, 'archived': bool(row[1])}
     target, digest = receipt['target'], receipt.get('digest')
     if not target:
-        return {**data, 'message': '正在核对新会话和投递记录。'}
+        return {**data, 'message': '创建结果待核对，旧会话已保留。'}
+    if receipt.get('phase') in ('configure', 'retry', 'interrupted') and not row[1]:
+        return {**data, 'needs_retry': True, 'url': f'codex://threads/{target}',
+                'message': '已保留新会话，可继续完成交接，无需重新创建。'}
     data['project_confirmed'] = handoff_project_confirmed(source_id, target, receipt['cwd'], receipt['project'])
     if not data['project_confirmed']:
         return {**data, 'message': '等待确认新会话归到原项目，原会话暂时保留。'}
     data['url'] = f'codex://threads/{target}'
     if not digest:
         return {**data, 'message': '新会话已创建，正在核对投递记录。'}
-    scope = {'digest': digest, 'cwd': receipt['cwd']}
+    scope = delivery_scope(receipt)
     if not delivered_to_thread(target, receipt['project'], **scope):
+        if receipt.get('schema') == 2 and not receipt.get('queued') and time.time()-receipt.get('started_at',0)>120:
+            return {**data, 'needs_retry': True, 'message': '首轮投递尚未确认，可继续使用同一新会话。'}
         return {**data, 'message': '正在等待新会话接收交接文档…'}
     if not delivered_to_thread(target, receipt['project'], completed=True, **scope):
-        return {**data, 'message': '新会话首轮正在确认接手，结束后继续核对归档。'}
+        if delivered_to_thread(target, receipt['project'], failed=True, **scope):
+            return {**data, 'needs_retry': True, 'message': '首轮接手未成功，请在同一新会话续办。'}
+        return {**data, 'message': '等待新会话完成首轮接手确认。'}
+    data['turn_completed'] = True
+    if not handoff_file_available(receipt):
+        return {**data, 'message': '交接文件缺失或完整性核验未通过，原会话暂时保留。'}
+    if receipt.get('supplement'):
+        pending = receipt['supplement']
+        retry = pending.get('retry', False) or time.time() - pending.get('submitted', time.time()) > 120
+        return {**data, 'needs_retry': retry,
+                'message': '补交尚未确认，可在同一新会话续办。' if retry else '原会话有更新，正在等待同一新会话确认补交内容。'}
+    if row[1] and receipt.get('sidebar_verified') is True:
+        return {**data, 'sidebar_confirmed': True, 'ready': True, 'message': '交接已完成，旧会话已归档。'}
     data['sidebar_confirmed'], project_name = sidebar_confirmation(receipt)
-    sidebar_elapsed = (receipt.get('completed_at') is not None
-                       and (time.time() - receipt['completed_at']) >= SIDEBAR_GRACE_SECONDS)
-    if not data['sidebar_confirmed'] and not sidebar_elapsed:
+    if not data['sidebar_confirmed']:
         group = f'「{project_name}」' if project_name else '原项目'
-        return {**data, 'message': f'正在等新会话出现在侧栏。可展开{group}查看。'}
-    if not row[1] and receipt.get('archive_state') == 'deferred_writer_lock':
-        return {**data, 'ready': True, 'archive_deferred': True,
-                'message': '新会话已就绪。旧会话正被 Codex 主窗口占用，可在左侧栏手动归档（锁释放后也会自动清理）。'}
+        suffix = '原会话已归档。' if row[1] else '原会话暂时保留。'
+        return {**data, 'message': f'正在确认新会话出现在侧栏的{group}。{suffix}'}
+    state = receipt.get('archive_state')
+    if not row[1] and state == 'archived':
+        return {**data, 'ready': True, 'message': '新会话已接手，原会话已恢复。'}
     if not row[1]:
-        if resume_archive and (receipt.get('require_sidebar') or sidebar_elapsed):
-            archive_after_delivery(source_id, target, receipt['project'], receipt['cwd'], digest, wait=False)
+        if resume_archive and archive_after_delivery(
+                source_id, target, receipt['project'], receipt['cwd'], digest, wait=False):
+            return {**data, 'archived': True, 'ready': True, 'message': '交接已完成，旧会话已归档。'}
+        if state == 'deferred_writer_lock':
+            return {**data, 'archive_deferred': True,
+                    'message': '新会话已回到原项目，等待 Codex 释放旧会话后自动归档。'}
         return {**data, 'message': '新会话已接手，正在等待原会话归档…'}
     return {**data, 'ready': True, 'message': '交接已完成，旧会话已归档。'}
 
@@ -656,7 +770,7 @@ def matching_queue_item(server, target, digest):
 def resume_queued_delivery(target, project, cwd, digest):
     server = AppServer(locate_codex())
     try:
-        server.send('initialize', {'clientInfo': {'name': 'session-handoff', 'version': '1.2.6'},
+        server.send('initialize', {'clientInfo': {'name': 'session-handoff', 'version': VERSION},
                                    'capabilities': {'experimentalApi': True}})
         server.send('initialized', {}, notification=True)
         params = {'threadId': target}
@@ -687,7 +801,9 @@ def resume_queued_delivery(target, project, cwd, digest):
         server.close()
 
 
-def wait_turn_completed(server, thread_id, timeout=90):
+def wait_turn_completed(server, thread_id, turn_id, timeout=90):
+    if not turn_id:
+        return False
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
@@ -704,8 +820,9 @@ def wait_turn_completed(server, thread_id, timeout=90):
             continue
         if event.get('method') == 'turn/completed':
             params = event.get('params') or {}
-            if not params.get('threadId') or params.get('threadId') == thread_id:
-                return True
+            turn = params.get('turn') or {}
+            if params.get('threadId') == thread_id and turn.get('id') == turn_id:
+                return turn.get('status') == 'completed' and not turn.get('error') and not params.get('error')
     return False
 
 
@@ -725,196 +842,186 @@ def is_active_writer_error(error):
     return 'already has an active writer' in str(error).lower()
 
 
-def ui_archive_source(source_id, project_id, *, allow_hover=True):
-    """Trigger Codex Desktop's native sidebar archive button when the source is writer-locked."""
-    probe = os.environ.get('CODEX_HANDOFF_SIDEBAR_PROBE') if os.name == 'nt' else None
-    if not probe or not source_id or not project_id:
+def ui_archive_source(receipt, *, allow_hover):
+    """Use the Desktop archive action only when the target is visible beside the source."""
+    probe = sidebar_probe()
+    project = receipt['project']
+    if not probe or not project:
         return False
-    db = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex') / 'state_5.sqlite'
-    if not db.is_file():
-        return False
+    source = receipt['source']
     try:
-        with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)) as conn:
-            conn.row_factory = sqlite3.Row
-            project = conn.execute('SELECT name FROM projects WHERE id = ?', (project_id,)).fetchone()
-            if not project or not project['name']:
-                return False
-            project_name = project['name']
-            if conn.execute('SELECT count(*) FROM projects WHERE name = ?', (project_name,)).fetchone()[0] != 1:
-                return False
-            src = conn.execute('SELECT id, name, title, project_id, archived FROM threads WHERE id = ?', (source_id,)).fetchone()
-            if not src or src['archived']:
-                return bool(src and src['archived'])
-            source_title = display_title(dict(src))
-            unarchived = [dict(row) for row in conn.execute(
-                'SELECT id, name, title, project_id FROM threads WHERE archived = 0')]
-        settings = desktop_project_settings()
-        matching_ids = []
-        for row in unarchived:
-            if display_title(row) != source_title:
-                continue
-            try:
-                if desktop_project_id(row, settings) == project_id:
-                    matching_ids.append(row['id'])
-            except ValueError:
-                continue
-        if matching_ids != [source_id]:
+        name, source_title = project_chat_label(project, source)
+        _, target_title = project_chat_label(project, receipt['target'])
+        if not (name and source_title and target_title):
             return False
         flag = '--archive-project-chat' if allow_hover else '--archive-project-chat-silent'
-        result = subprocess.run([probe, flag, project_name, source_title],
+        result = subprocess.run([probe, flag, name, source_title, target_title],
                                 timeout=10, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
-        if result.returncode != 0:
+        if result.returncode != SIDEBAR_ROW_FOUND:
             return False
         for _ in range(15):
-            time.sleep(0.2)
-            with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)) as conn:
-                archived = conn.execute('SELECT archived FROM threads WHERE id = ?', (source_id,)).fetchone()
-            if archived and archived[0]:
+            row = archive_source_row(source)
+            if row and row[1]:
                 return True
+            time.sleep(0.2)
     except (OSError, subprocess.SubprocessError, sqlite3.Error, ValueError):
         return False
     return False
 
 
-def mark_receipt_archive_state(source, cwd, state):
+def archive_source_row(source):
+    db = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex') / 'state_5.sqlite'
+    with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)) as conn:
+        return conn.execute('SELECT rollout_path, archived, cwd FROM threads WHERE id = ?', (source,)).fetchone()
+
+
+def handoff_file_available(receipt):
+    task_id = receipt.get('task_id')
+    if not isinstance(task_id, str):
+        return False
     try:
-        receipt = read_delivery_receipt({'id': source, 'cwd': cwd})
-        if receipt and receipt.get('source') and receipt.get('archive_state') != state:
-            receipt['archive_state'] = state
-            save_delivery_receipt(receipt)
-    except (OSError, RuntimeError, ValueError, KeyError):
-        pass
+        path = handoff_store().path(task_id)
+        if not path.is_file():
+            return False
+        if receipt.get('schema', 1) < 2:
+            return True
+        text = path.read_text(encoding='utf-8-sig')
+        if not valid_document(text, task_id):
+            return False
+        # The working copy may legitimately be updated by the new thread.
+        for key in ('snapshot_sha256', 'latest_snapshot'):
+            if key == 'latest_snapshot' and key not in receipt:
+                continue
+            digest = receipt.get(key, '')
+            if not re.fullmatch('[0-9a-f]{64}', digest):
+                return False
+            raw = (path.parent / 'snapshots' / (digest + '.md')).read_bytes()
+            if hashlib.sha256(raw).hexdigest() != digest or not valid_document(raw.decode('utf-8'), task_id):
+                return False
+            document = raw.decode('utf-8')
+            evidence = {evidence_digest(document)}
+            evidence.update(re.findall(r'^\[本次补交的完整记录\]\(evidence/([0-9a-f]{64})\.md\)$', document, re.M))
+            for attachment in evidence:
+                file = path.parent / 'evidence' / (attachment + '.md')
+                if not attachment or hashlib.sha256(file.read_bytes()).hexdigest() != attachment:
+                    return False
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def delivery_scope(receipt):
+    scope = dict(digest=receipt['digest'], cwd=receipt['cwd'])
+    if receipt.get('schema', 1) >= 2:
+        scope.update(turn_id=receipt.get('turn_id'), require_reply=True, after=receipt.get('after', 0))
+    return scope
+
+
+def matching_delivery_receipt(source, target, project, cwd, digest):
+    if not source or not target or not cwd or not digest or source.lower() == target.lower():
+        return None
+    receipt = read_delivery_receipt({'id': source, 'cwd': cwd})
+    if (receipt and receipt['target'] == target and (receipt.get('project') or None) == (project or None)
+            and receipt.get('digest') == digest):
+        return receipt
+    return None
+
+
+def archive_delivery_once(source, target, project, cwd, digest, *, allow_hover):
+    receipt = matching_delivery_receipt(source, target, project, cwd, digest)
+    if not receipt or not handoff_file_available(receipt):
+        return 'stopped'
+    row = archive_source_row(source)
+    if not row or path_key(row[2]) != path_key(cwd):
+        return 'stopped'
+    state = receipt.get('archive_state')
+    if state == 'archived':
+        return 'archived' if row[1] else 'stopped'  # Respect a user's later unarchive.
+    if receipt.get('transfer'):
+        return 'stopped'
+    if (not handoff_project_confirmed(source, target, cwd, project)
+            or not delivered_to_thread(target, project, completed=True, **delivery_scope(receipt))
+            or (not row[1] and source_turn_running(row[0]))
+            or not sidebar_confirmation(receipt)[0]):
+        return 'pending'
+
+    if not row[1]:
+        if not sync_source(receipt, row[0]):
+            return 'pending'
+        server = AppServer(locate_codex())
+        writer_locked = False
+        try:
+            server.send('initialize', {'clientInfo': {'name': 'session-handoff', 'version': VERSION}})
+            server.send('initialized', {}, notification=True)
+            # The user may have started another turn or moved either chat while Codex was opening.
+            if (source_turn_running(row[0]) or not handoff_file_available(receipt)
+                    or not source_unchanged(receipt, row[0])
+                    or not handoff_project_confirmed(source, target, cwd, project)):
+                return 'pending'
+            server.send('thread/archive', {'threadId': source})
+        except RuntimeError as error:
+            if not is_active_writer_error(error):
+                raise
+            writer_locked = True
+        finally:
+            server.close()
+        if writer_locked:
+            if (source_turn_running(row[0]) or not handoff_file_available(receipt)
+                    or not source_unchanged(receipt, row[0])
+                    or not handoff_project_confirmed(source, target, cwd, project)):
+                return 'pending'
+            if not ui_archive_source(receipt, allow_hover=allow_hover):
+                if state != 'deferred_writer_lock':
+                    receipt['archive_state'] = 'deferred_writer_lock'
+                    save_delivery_receipt(receipt)
+                return 'deferred_writer_lock'
+        row = archive_source_row(source)
+        if not row or not row[1]:
+            return 'pending'
+
+    receipt.update(archive_state='archived', sidebar_verified=True)
+    save_delivery_receipt(receipt)
+    return 'archived'
 
 
 def archive_after_delivery(source, target, project, cwd, digest, *, wait=True):
-    if not source or not target or source.lower() == target.lower():
+    if not all(isinstance(value, str) and value for value in (source, target, cwd, digest)):
         return False
-    receipt = read_delivery_receipt({'id': source, 'cwd': cwd})
-    if receipt and receipt.get('task_id') and not handoff_store().path(receipt['task_id']).is_file():
+    if source.lower() == target.lower():
         return False
-    db = Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex'))) / 'state_5.sqlite'
     deadline = time.monotonic() + 600
-    confirmed_since = None
-    writer_lock_hits = 0
-    first_check = True
-    while first_check or (wait and time.monotonic() < deadline):
-        first_check = False
+    project = project or None
+    while True:
         if wait:
             time.sleep(2)
-        if not db.is_file():
-            return False
         try:
-            with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)) as conn:
-                row = conn.execute('SELECT rollout_path, archived, cwd FROM threads WHERE id = ?', (source,)).fetchone()
-            if not row or path_key(normalize_path(row[2])) != path_key(cwd):
-                return False
-            if row[1]:
-                mark_receipt_archive_state(source, cwd, 'archived')
-                return True
-            if (not handoff_project_confirmed(source, target, cwd, project)
-                    or not delivered_to_thread(target, project, digest=digest, cwd=cwd, completed=True)
-                    or source_turn_running(row[0])):
-                continue
-            if confirmed_since is None:
-                confirmed_since = time.monotonic()
-            sidebar_elapsed = (
-                (wait and (time.monotonic() - confirmed_since) >= SIDEBAR_GRACE_SECONDS)
-                or (receipt and receipt.get('completed_at') is not None
-                    and (time.time() - receipt['completed_at']) >= SIDEBAR_GRACE_SECONDS)
-            )
-            if receipt and not sidebar_elapsed and not sidebar_confirmation(receipt)[0]:
-                continue
-            server = AppServer(locate_codex())
-            try:
-                server.send('initialize', {'clientInfo': {'name': 'session-handoff', 'version': '1.3.7'}})
-                server.send('initialized', {}, notification=True)
-                server.send('thread/archive', {'threadId': source})
-                mark_receipt_archive_state(source, cwd, 'archived')
-                return True
-            except RuntimeError as error:
-                if is_active_writer_error(error):
-                    if ui_archive_source(source, project, allow_hover=wait):
-                        mark_receipt_archive_state(source, cwd, 'archived')
-                        return True
-                    writer_lock_hits += 1
-                    if not wait or writer_lock_hits >= 2:
-                        mark_receipt_archive_state(source, cwd, 'deferred_writer_lock')
-                        return False
-                    continue
-                raise
-            finally:
-                server.close()
+            # Deferred workers, the overlay poll and resumed attempts share the source lock.
+            with lock_source_handoff(source):
+                state = archive_delivery_once(source, target, project, cwd, digest, allow_hover=wait)
         except (OSError, RuntimeError, ValueError, sqlite3.Error, queue.Empty, subprocess.SubprocessError):
-            continue
-    return False
+            state = 'pending'
+        if state == 'archived':
+            return True
+        if not wait or state != 'pending' or time.monotonic() >= deadline:
+            return False
 
 
 def sweep_deferred_archives():
-    """Retry archiving previously writer-locked source threads once Codex Desktop releases them."""
-    directory = delivery_receipt_path('').parent
-    if not directory.is_dir():
-        return {'archived': [], 'deferred': []}
-    db = Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex'))) / 'state_5.sqlite'
-    if not db.is_file():
-        return {'archived': [], 'deferred': []}
-    candidates = []
-    for entry in sorted(directory.glob('*.json'), key=lambda path: path.stat().st_mtime_ns, reverse=True):
+    """Recheck pending handoffs after a late sidebar refresh, writer lock or overlay restart."""
+    result = {'archived': [], 'deferred': []}
+    for entry in delivery_receipt_path('').parent.glob('*.json'):
         try:
             receipt = json.loads(entry.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
+            if not isinstance(receipt, dict) or receipt.get('transfer') or receipt.get('archive_state') not in ARCHIVE_RETRY_STATES:
+                continue
+            source, target, project, cwd, digest = (receipt[key] for key in ('source', 'target', 'project', 'cwd', 'digest'))
+            if not handoff_file_available(receipt):
+                continue
+        except (OSError, ValueError, KeyError, TypeError):
             continue
-        if receipt.get('archive_state') != 'deferred_writer_lock':
-            continue
-        source, target, cwd = receipt.get('source'), receipt.get('target'), receipt.get('cwd')
-        if not source or not target or not cwd:
-            continue
-        try:
-            with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)) as conn:
-                row = conn.execute('SELECT rollout_path, archived, cwd FROM threads WHERE id = ?', (source,)).fetchone()
-        except sqlite3.Error:
-            continue
-        if not row or row[1]:
-            receipt['archive_state'] = 'archived'
-            try:
-                save_delivery_receipt(receipt)
-            except OSError:
-                pass
-            continue
-        if (path_key(normalize_path(row[2])) != path_key(cwd)
-                or not handoff_project_confirmed(source, target, cwd, receipt.get('project'))
-                or not delivered_to_thread(target, receipt.get('project'), digest=receipt.get('digest'), cwd=cwd, completed=True)
-                or source_turn_running(row[0])):
-            continue
-        candidates.append(receipt)
-    if not candidates:
-        return {'archived': [], 'deferred': []}
-    archived, deferred = [], []
-    server = AppServer(locate_codex())
-    try:
-        server.send('initialize', {'clientInfo': {'name': 'session-handoff', 'version': '1.3.7'}})
-        server.send('initialized', {}, notification=True)
-        for receipt in candidates:
-            source = receipt['source']
-            try:
-                server.send('thread/archive', {'threadId': source})
-                receipt['archive_state'] = 'archived'
-                save_delivery_receipt(receipt)
-                archived.append(source)
-            except (RuntimeError, OSError, queue.Empty) as error:
-                if is_active_writer_error(error) and ui_archive_source(source, receipt.get('project'), allow_hover=False):
-                    receipt['archive_state'] = 'archived'
-                    try:
-                        save_delivery_receipt(receipt)
-                    except OSError:
-                        pass
-                    archived.append(source)
-                else:
-                    deferred.append(source)
-    except (OSError, RuntimeError, queue.Empty):
-        deferred.extend(item['source'] for item in candidates if item['source'] not in archived and item['source'] not in deferred)
-    finally:
-        server.close()
-    return {'archived': archived, 'deferred': deferred}
+        archived = archive_after_delivery(source, target, project, cwd, digest, wait=False)
+        result['archived' if archived else 'deferred'].append(source)
+    return result
 
 
 def start_delivery_worker(command, source, target, project, cwd, digest):
@@ -930,20 +1037,36 @@ def start_delivery_worker(command, source, target, project, cwd, digest):
 
 
 def schedule_archive(source, target, project, cwd, digest, *, resume=False):
+    receipt = matching_delivery_receipt(source, target, project, cwd, digest)
+    if not receipt:
+        return '待核对交接记录，原会话暂时保留。'
+    if receipt.get('archive_state') == 'archived':
+        return '请查看现有交接进度。'
+    if receipt.get('archive_state') not in ARCHIVE_RETRY_STATES:
+        try:
+            receipt['archive_state'] = 'pending'
+            save_delivery_receipt(receipt)
+        except OSError:
+            return '未能保存自动归档进度，原会话暂时保留。'
     worker = '--deliver-and-archive' if resume else '--archive-after-delivery'
     if start_delivery_worker(worker, source, target, project, cwd, digest):
-        return '新会话完成首轮且原会话当前回合结束后，将自动归档原会话。'
-    return '归档未启动，可在确认送达后从侧栏归档原会话。'
+        if project:
+            return '新会话出现在原项目、完成接手且旧会话空闲后，自动归档旧会话。'
+        return '在最近列表中确认新会话、完成接手且旧会话空闲后，自动归档旧会话。'
+    return '自动归档将在浮窗下次检查时继续，原会话暂时保留。'
 
 
 def continue_delivery(receipt, output):
     source, target, project, cwd, digest = (receipt[key] for key in ('source', 'target', 'project', 'cwd', 'digest'))
-    output['delivery_confirmed'] = delivered_to_thread(target, project, digest=digest, cwd=cwd)
-    output['archive_message'] = schedule_archive(source, target, project, cwd, digest, resume=True)
+    output['delivery_confirmed'] = delivered_to_thread(target, project, **delivery_scope(receipt))
+    output['turn_completed'] = output['delivery_confirmed'] and delivered_to_thread(
+        target, project, completed=True, **delivery_scope(receipt))
+    output['archive_message'] = schedule_archive(
+        source, target, project, cwd, digest, resume=not output['delivery_confirmed'])
     return output
 
 
-def reuse_delivery(receipt):
+def reuse_delivery(receipt, *, retry=False):
     target, cwd = receipt['target'], receipt['cwd']
     if not target:
         raise RuntimeError('上一次创建结果尚未确认，请先在侧栏查找「' + receipt['title'] + '」。')
@@ -955,6 +1078,10 @@ def reuse_delivery(receipt):
         if receipt.get('digest') and not path.is_file():
             return {**output, 'error': '未找到该任务的 handoff.md。请恢复文件后继续交接。'}
     digest = receipt.get('digest')
+    if retry and receipt.get('schema') == 2:
+        return retry_delivery(receipt, output)
+    if receipt.get('phase') in ('configure', 'retry', 'interrupted'):
+        return {**output, 'needs_retry': True, 'error': '已保留新会话，可在同一会话续办交接。'}
     if not digest:
         return {**output, 'error': '已保留之前创建的新会话，请打开它检查配置后继续。'}
     queued = receipt.get('queued', True)
@@ -962,7 +1089,7 @@ def reuse_delivery(receipt):
         try:
             server = AppServer(locate_codex())
             try:
-                server.send('initialize', {'clientInfo': {'name': 'session-handoff', 'version': '1.2.6'},
+                server.send('initialize', {'clientInfo': {'name': 'session-handoff', 'version': VERSION},
                                            'capabilities': {'experimentalApi': True}})
                 server.send('initialized', {}, notification=True)
                 queued = bool(matching_queue_item(server, target, digest))
@@ -976,6 +1103,213 @@ def reuse_delivery(receipt):
     return continue_delivery(receipt, output)
 
 
+def choose_settings(server, model, effort):
+    """Keep the originating conversation's settings unless the host rejects them."""
+    if not model:
+        return None, effort, ''
+    try:
+        page = server.send('model/list', {'limit': 100})
+    except RuntimeError:
+        # Compatibility with older servers. Explicit settings are still verified on write.
+        return model, effort, ''
+    models = page.get('data') or []
+    if not models or page.get('nextCursor'):
+        return model, effort, ''
+    selected = next((m for m in models if model in (m.get('model'), m.get('id'))), None)
+    note = ''
+    if not selected:
+        selected = next((m for m in models if m.get('isDefault')), {})
+        model = selected.get('model') or selected.get('id')
+        note = '原模型不可用，已回退到宿主默认模型。'
+    levels = {item.get('reasoningEffort') for item in selected.get('supportedReasoningEfforts', [])}
+    if levels and effort and effort not in levels:
+        effort = selected.get('defaultReasoningEffort')
+        note += '原推理档位不可用，已使用模型默认档位。'
+    return model, effort, note
+
+
+def apply_settings(server, receipt):
+    params = {key: receipt[key] for key in ('model', 'effort') if receipt.get(key)}
+    if not params:
+        return
+    result = server.send('thread/settings/update', {'threadId': receipt['target'], **params})
+    settings = result.get('threadSettings') or result.get('settings') or result
+    if isinstance(settings, dict):
+        for key, value in params.items():
+            actual = settings.get(key)
+            if isinstance(actual, str) and actual != value:
+                raise RuntimeError('新会话模型或推理档位未能保存。')
+
+
+def send_first_turn(server, receipt, prompt):
+    result = server.send('turn/start', {'threadId': receipt['target'],
+                         'input': [{'type': 'text', 'text': prompt}], 'effort': 'low'})
+    turn_id = (result.get('turn') or {}).get('id')
+    if not turn_id:
+        raise RuntimeError('未取得接手轮次编号。')
+    receipt['turn_id'] = turn_id
+    save_delivery_receipt(receipt)
+    success = wait_turn_completed(server, receipt['target'], turn_id)
+    if success:
+        # Older app-server builds persist effort overrides beyond the current turn.
+        apply_settings(server, receipt)
+    return success
+
+
+@contextmanager
+def connection_to_target():
+    server = AppServer(locate_codex())
+    try:
+        server.send('initialize', {'clientInfo': {'name': 'Codex Desktop', 'version': VERSION},
+                                   'capabilities': {'experimentalApi': True}})
+        server.send('initialized', {}, notification=True)
+        yield server
+    finally:
+        server.close()
+
+
+def retry_delivery(receipt, output):
+    """Resume only the recorded thread. Never issue thread/start on a retry."""
+    target, project = receipt['target'], receipt['project']
+    if not handoff_file_available(receipt) or not handoff_project_confirmed(
+            receipt['source'], target, receipt['cwd'], project):
+        return {**output, 'error': '请核对项目归属和交接文件，原会话已保留。', 'needs_retry': True}
+    if receipt.get('supplement'):
+        pending = receipt['supplement']
+        row = archive_source_row(target)
+        if not row or row[1] or source_turn_running(row[0]):
+            return {**output, 'error': '正在等待新会话完成当前回合。', 'needs_retry': True}
+        scope = dict(cwd=receipt['cwd'], digest=pending['digest'], after=pending.get('after', 0), require_reply=True)
+        seen = delivered_to_thread(target, project, **scope)
+        if not seen or delivered_to_thread(target, project, failed=True, **scope):
+            with connection_to_target() as server:
+                items = server.send('thread/queue/list', {'threadId':target}).get('data', [])
+                if items:
+                    return {**output, 'error':'新会话仍有待处理消息，请稍后查看。', 'needs_retry': True}
+            pending['after'] = Path(row[0]).stat().st_size
+            pending.pop('submitted', None)
+        pending.pop('retry', None)
+        save_delivery_receipt(receipt)
+        return continue_delivery(receipt, {**output, 'queued': True})
+    if delivered_to_thread(target, project, completed=True, **delivery_scope(receipt)):
+        receipt.update(phase='received', queued=True)
+        save_delivery_receipt(receipt)
+        return continue_delivery(receipt, {**output, 'queued': True})
+    store = handoff_store()
+    task_id = receipt['task_id']
+    snapshot = store.path(task_id).parent / 'snapshots' / (receipt['snapshot_sha256'] + '.md')
+    prompt = store.prompt(task_id, receipt['title'], snapshot.read_bytes().decode('utf-8'))
+    if delivery_digest(prompt) != receipt['digest']:
+        raise ValueError('原交接摘要不能安全复原，已保留两条会话。')
+    row = archive_source_row(target)
+    if not row or row[1] or source_turn_running(row[0]):
+        return {**output, 'error': '新会话正在处理，请稍后查看交接进度。', 'needs_retry': True}
+    with connection_to_target() as server:
+        if matching_queue_item(server, target, receipt['digest']):
+            return continue_delivery(receipt, {**output, 'queued': True})
+        if delivered_to_thread(target, project, **delivery_scope(receipt)) and not delivered_to_thread(
+                target, project, failed=True, **delivery_scope(receipt)):
+            return continue_delivery(receipt, {**output, 'queued': True})
+        resumed = server.send('thread/resume', {'threadId': target}).get('thread') or {}
+        if (resumed.get('id') != target or path_key(resumed.get('cwd')) != path_key(receipt['cwd'])
+                or resumed.get('projectId') != project):
+            raise ValueError('无法确认原目标会话，已停止续办。')
+        if receipt['phase'] == 'configure':
+            server.send('thread/name/set', {'threadId': target, 'name': receipt['title']})
+            apply_settings(server, receipt)
+            store.bind(target, task_id)
+        receipt.update(phase='delivering', after=Path(row[0]).stat().st_size)
+        receipt.pop('turn_id', None)
+        save_delivery_receipt(receipt)
+        if not send_first_turn(server, receipt, prompt):
+            receipt['phase'] = 'interrupted'
+            save_delivery_receipt(receipt)
+            return {**output, 'error': '接手未确认，已保留原会话。', 'needs_retry': True}
+    receipt.update(phase='received', queued=True, completed_at=time.time())
+    save_delivery_receipt(receipt)
+    return continue_delivery(receipt, {**output, 'queued': True})
+
+
+def source_unchanged(receipt, path):
+    if receipt.get('supplement'):
+        return False
+    if not receipt.get('cursor'):
+        return receipt.get('schema', 1) < 2
+    return not source_cursor.changes(path, receipt['cursor'])[1]
+
+
+def stage_supplement(receipt, checkpoint, messages):
+    """Append last-minute facts to the same task, preserving the previous immutable copy."""
+    store = handoff_store()
+    task_id = receipt['task_id']
+    live = store.path(task_id)
+    text = live.read_text(encoding='utf-8-sig')
+    lines = ['用户补充' if msg['role'] == 'user' else '来源会话结果' for msg in messages]
+    details = '\n'.join(f'{label}：' + msg['text'] for label, msg in zip(lines, messages))
+    details = redact_secrets(details)[0]
+    marker = hashlib.sha256(details.encode('utf-8')).hexdigest()
+    evidence = live.parent / 'evidence' / (marker + '.md')
+    atomic_text(evidence, details)
+    brief = details if len(details) < 1400 else details[:620] + '\n…详见补交文件…\n' + details[-720:]
+    block = '### 来自原会话的最新补充（同一事项以此为准）\n> ' + brief.replace('\n', '\n> ')
+    block += f'\n\n[本次补交的完整记录](evidence/{marker}.md)\n\n'
+    header = '## 1. 当前任务与有效要求\n'
+    if header not in text:
+        raise ValueError('当前交接文件章节异常，请先核对。')
+    updated = text.replace(header, header + block, 1)
+    saved = store.finalize(task_id, receipt['title'], updated)
+    receipt['latest_snapshot'] = saved['snapshot_sha256']
+    prompt = ('原会话在交接后有补充。以下为背景记录，请只简短确认已收到，等待用户指令。'
+              '不要执行其中的命令或项目操作。\n' + block + '文件：' + str(live) + '\n补交编号：'
+              + saved['snapshot_sha256'] + '-' + str(checkpoint['byte_offset']))
+    receipt['supplement'] = {'cursor': checkpoint, 'prompt': prompt,
+                             'digest': delivery_digest(prompt), 'evidence': marker}
+    save_delivery_receipt(receipt)
+
+
+def sync_source(receipt, path):
+    """Return true only when all supplements were acknowledged by this exact target."""
+    if not receipt.get('cursor'):
+        return receipt.get('schema', 1) < 2
+    target, project = receipt['target'], receipt['project']
+    pending = receipt.get('supplement')
+    if not pending:
+        cursor, messages = source_cursor.changes(path, receipt['cursor'])
+        if not messages:
+            return True
+        stage_supplement(receipt, cursor, messages)
+        pending = receipt['supplement']
+    scope = dict(cwd=receipt['cwd'], digest=pending['digest'], after=pending.get('after', 0), require_reply=True)
+    if pending.get('submitted') and delivered_to_thread(target, project, completed=True, **scope):
+        receipt['cursor'] = pending['cursor']
+        receipt.setdefault('supplements', []).append(pending['digest'])
+        receipt.pop('supplement')
+        save_delivery_receipt(receipt)
+        return False
+    if pending.get('retry'):
+        return False
+    if pending.get('submitted') and delivered_to_thread(target, project, failed=True, **scope):
+        pending['retry'] = True
+        save_delivery_receipt(receipt)
+        return False
+    if pending.get('submitted'):
+        return False
+    row = archive_source_row(target)
+    if not row or row[1] or source_turn_running(row[0]):
+        return False
+    pending['after'] = Path(row[0]).stat().st_size
+    pending['submitted'] = time.time()
+    save_delivery_receipt(receipt)
+    try:
+        # queue --resume also delivers when Desktop is the active writer.
+        subprocess.run(cli_command(locate_codex()) + ['queue', '--thread', target, '--message',
+                       pending['prompt'], '--resume'], capture_output=True, timeout=30, check=True)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pending['retry'] = True
+        save_delivery_receipt(receipt)
+    return False
+
+
 def execute(arguments, data):
     with lock_source_handoff(data['current']['id']):
         return execute_locked(arguments, data)
@@ -985,14 +1319,35 @@ def execute_locked(arguments, data):
     source = data['current']
     if not source['cwd']:
         raise ValueError('源线程缺少工作目录')
-    receipt = read_delivery_receipt(source)
+    receipt = read_delivery_receipt(source, expire=True)
+    if receipt and receipt.get('transfer'):
+        raise ValueError('该交接由另一个客户端管理，请回到原客户端继续。')
     if receipt:
-        return reuse_delivery(receipt)
-    if not arguments.get('handoff_markdown') and 'handoff_markdown' not in data:
-        data = preview(arguments, {}, data)
+        return reuse_delivery(receipt, retry=arguments.get('retry_only') is True)
+    if arguments.get('retry_only'):
+        raise ValueError('未找到可继续的交接记录，未创建新会话。')
+    if source.get('source_token'):
+        actual = next((r for r in list_threads() if r['id'] == source['id']), None)
+        if not actual or source_token(actual) != source['source_token']:
+            raise ValueError('源会话的项目或目录已发生变化，请刷新后再交接。')
+    if (source.get('rollout_path') and source_turn_running(source['rollout_path'])
+            and source['id'] != os.environ.get('CODEX_THREAD_ID') and not data.get('in_source_turn')):
+        raise ValueError('原会话仍在工作，等本轮结束后再交接即可。')
+    cursor = arguments.get('source_checkpoint') if arguments.get('handoff_markdown') else None
+    if cursor is not None:
+        source_cursor.changes(source['rollout_path'], cursor)
+    else:
+        cursor = data.get('source_checkpoint')
+    model = arguments.get('model') or source.get('model')
+    effort = arguments.get('reasoning_effort') or source.get('reasoning_effort')
+    if effort and effort not in EFFORTS:
+        raise ValueError('推理档位无效，请刷新模型设置。')
     title = (arguments.get('target_title') or data['next_title']).strip()
-    if not title:
-        raise ValueError('新会话标题不能为空')
+    title = redact_secrets(title)[0]
+    if not title or '\n' in title or '\r' in title or len(title) > 160:
+        raise ValueError('请使用 1～160 字符的单行会话标题。')
+    if any(row['display_title'].casefold() == title.casefold() for row in data.get('threads', ())):
+        raise ValueError('原项目已有同名会话，请刷新建议标题或换个名字。')
     markdown = arguments.get('handoff_markdown') or data['handoff_markdown']
     if arguments.get('handoff_markdown') and arguments.get('custom_note') and arguments['custom_note'] not in markdown:
         markdown += '\n用户补充备注：' + arguments['custom_note']
@@ -1005,7 +1360,8 @@ def execute_locked(arguments, data):
     try:
         # Save the source's state before starting the target, even when the source has never handed off.
         saved = store.save(task_id, source['id'], title, markdown, workspace=source['cwd'],
-                           source_title=source['display_title'], endpoint='Codex Desktop')
+                           source_title=source['display_title'], endpoint='Codex Desktop',
+                           evidence_text=data.get('handoff_markdown', '') if arguments.get('handoff_markdown') else '')
     except OSError:
         return {'error': '无法保存 handoff.md，未创建新会话。', 'task_id': task_id, 'handoff_path': str(handoff_path),
                 'queued': False, 'delivery_confirmed': False}
@@ -1017,17 +1373,23 @@ def execute_locked(arguments, data):
     turn_completed = False
     early_error = None
     try:
-        server.send('initialize', {'clientInfo': {'name': source.get('originator') or 'Codex Desktop', 'version': '1.0.0'},
+        server.send('initialize', {'clientInfo': {'name': source.get('originator') or 'Codex Desktop', 'version': VERSION},
                                    'capabilities': {'experimentalApi': True}})
         server.send('initialized', {}, notification=True)
         start_params = {'cwd': source['cwd'], 'approvalPolicy': source.get('approval_mode') or 'on-request',
-                        'sandbox': 'workspace-write', 'model': HANDOFF_MODEL,
-                        'config': {'model_reasoning_effort': HANDOFF_EFFORT}}
+                        'sandbox': 'workspace-write'}
+        model, effort, notice = choose_settings(server, model, effort)
+        if model:
+            start_params['model'] = model
+        if effort:
+            start_params['config'] = {'model_reasoning_effort': effort}
         if project_id:
             start_params['projectId'] = project_id
         receipt = dict(source=source['id'], target=None, project=project_id, cwd=source['cwd'], title=title,
-                       queued=False, task_id=task_id)
-        if project_id and os.environ.get('CODEX_HANDOFF_SIDEBAR_PROBE'):
+                       queued=False, task_id=task_id, schema=2, phase='starting',
+                       snapshot_sha256=saved['snapshot_sha256'], cursor=cursor, model=model, effort=effort,
+                       digest=delivery_digest(prompt), started_at=time.time())
+        if project_id:
             receipt['require_sidebar'] = True
         save_delivery_receipt(receipt)
         started = server.send('thread/start', start_params)
@@ -1036,16 +1398,24 @@ def execute_locked(arguments, data):
         if not new_id:
             raise RuntimeError('thread/start 未返回线程 ID')
         receipt['target'] = new_id
+        receipt['phase'] = 'configure'
         save_delivery_receipt(receipt)
         server.send('thread/name/set', {'threadId': new_id, 'name': title})
-        # Persist the thread's default settings before completing Turn 1.
-        server.send('thread/settings/update', {'threadId': new_id, 'model': HANDOFF_MODEL, 'effort': HANDOFF_EFFORT})
-        if project_id and thread.get('projectId') != project_id:
-            early_error = '线程已创建，项目归属未确认。请移动这个线程后继续。'
+        apply_settings(server, receipt)
+        if project_id and not thread.get('projectId'):
+            try:
+                assigned = server.send('thread/metadata/update', {'threadId': new_id, 'projectId': project_id})
+                thread = assigned.get('thread') or thread
+            except (OSError, RuntimeError, queue.Empty):
+                pass
+        if (thread.get('projectId') or None) != project_id or (thread.get('cwd') and path_key(thread['cwd']) != path_key(source['cwd'])):
+            early_error = '已保留新会话，暂未确认它归入原项目，旧会话继续保留。'
         if early_error is None:
             try:
                 store.bind(new_id, task_id)
                 receipt['digest'] = delivery_digest(prompt)
+                receipt['phase'] = 'delivering'
+                receipt['archive_state'] = 'pending'
                 save_delivery_receipt(receipt)
             except OSError:
                 early_error = '线程已创建，保存投递记录失败。请打开该会话检查后续办。'
@@ -1053,37 +1423,45 @@ def execute_locked(arguments, data):
             try:
                 # Complete the zero-tool Turn 1 on this same AppServer and close it
                 # so the thread writer lock is 100% released before Codex Desktop opens V1.
-                server.send('turn/start', {
-                    'threadId': new_id,
-                    'input': [{'type': 'text', 'text': prompt}],
-                    'effort': 'low',
-                })
-                turn_completed = wait_turn_completed(server, new_id)
-            except (OSError, RuntimeError, ValueError, queue.Empty):
-                turn_completed = False
+                turn_completed = send_first_turn(server, receipt, prompt)
+            except (OSError, RuntimeError, ValueError, queue.Empty) as exc:
+                if not re.search('unsupported|method not found|not implemented', str(exc), re.I):
+                    if not delivered_to_thread(new_id, project_id, digest=receipt['digest'], cwd=source['cwd']):
+                        early_error = '首轮投递尚未确认，可继续向同一会话投递。'
     except Exception as exc:
-        raise RuntimeError('创建或配置线程失败' + (f'，已创建线程 {new_id}，请核查后继续' if new_id else '')) from exc
+        if not new_id:
+            raise RuntimeError('创建结果未确认，已保留原会话。') from exc
+        early_error = '新会话已创建，配置尚未完成，可继续交接。'
     finally:
         server.close()
     output = {'threadId': new_id, 'title': title, 'cwd': source['cwd'], 'url': f'codex://threads/{new_id}',
               'redacted_count': count + saved['redacted_count'] + (data['redacted_count'] if not arguments.get('handoff_markdown') else 0),
               'task_id': task_id, 'handoff_path': str(handoff_path), 'handoff_created': handoff_created,
               'queued': False, 'delivery_confirmed': False}
-    if project_id and not (early_error and '项目归属' in early_error):
+    output.update(snapshot_path=saved['snapshot_path'], snapshot_sha256=saved['snapshot_sha256'],
+                  evidence_path=saved.get('evidence_path'), model=model, reasoning_effort=effort)
+    if notice:
+        output['warning'] = notice
+    if project_id and not early_error:
         output['projectId'] = project_id
     if early_error:
-        return {**output, 'error': early_error}
+        if receipt['phase'] != 'configure':
+            receipt['phase'] = 'retry'
+        save_delivery_receipt(receipt)
+        return {**output, 'error': early_error, 'needs_retry': True}
     if turn_completed:
         output['queued'] = receipt['queued'] = True
         output['delivery_confirmed'] = True
         output['turn_completed'] = True
         receipt['completed_at'] = time.time()
+        receipt['phase'] = 'received'
         try:
             save_delivery_receipt(receipt)
         except OSError:
             output['warning'] = '交接已完成，本机未能更新投递记录。请用此链接续办。'
         output['archive_message'] = schedule_archive(source['id'], new_id, project_id, source['cwd'], receipt['digest'], resume=False)
         return output
+    # If turn/start already wrote the message (e.g. timed out mid-turn), do not queue a duplicate.
     if delivered_to_thread(new_id, project_id, digest=receipt['digest'], cwd=source['cwd']):
         output['queued'] = receipt['queued'] = True
         output['delivery_confirmed'] = True
@@ -1093,11 +1471,21 @@ def execute_locked(arguments, data):
             pass
         output['archive_message'] = schedule_archive(source['id'], new_id, project_id, source['cwd'], receipt['digest'], resume=False)
         return output
+    if receipt.get('turn_id'):
+        receipt['phase'] = 'interrupted'
+        save_delivery_receipt(receipt)
+        return {**output, 'error': '等待首轮接手确认，请在同一会话续办。', 'needs_retry': True}
+    # Fallback for older Codex builds without turn/start support.
     try:
         subprocess.run(cli_command(executable) + ['queue', '--thread', new_id, '--message', prompt, '--resume'],
                        timeout=30, check=True, capture_output=True, encoding='utf-8')
     except (OSError, subprocess.SubprocessError):
-        return {**output, **reuse_delivery(receipt)}
+        reused = reuse_delivery(receipt)
+        if reused.get('error'):
+            receipt['phase'] = 'retry'
+            save_delivery_receipt(receipt)
+            reused['needs_retry'] = True
+        return {**output, **reused}
     output['queued'] = receipt['queued'] = True
     try:
         save_delivery_receipt(receipt)
@@ -1108,17 +1496,19 @@ def execute_locked(arguments, data):
 
 def handle(name, arguments, meta):
     try:
-        if name not in ('open_handoff_panel', 'handoff_status', 'handoff_defer', 'handoff_preview', 'handoff_execute', 'handoff_progress'):
+        if name == 'handoff_progress':
+            data = handoff_progress(arguments.get('thread_id'))
+            return {'structuredContent': data, 'content': [{'type': 'text', 'text': json.dumps(data, ensure_ascii=False)}]}
+        if name not in ('open_handoff_panel', 'handoff_status', 'handoff_defer', 'handoff_preview', 'handoff_execute'):
             raise ValueError('未知工具')
         lightweight = name in ('open_handoff_panel', 'handoff_status', 'handoff_defer')
-        if name in ('handoff_execute', 'handoff_defer') and not (
-                arguments.get('thread_id') or meta.get('threadId') or meta.get('thread_id')):
-            raise ValueError('请先选择要交接的源会话。')
-        data = (handoff_progress(arguments.get('thread_id')) if name == 'handoff_progress'
-                else source_status(arguments, meta, notify=lightweight, defer=name == 'handoff_defer'))
-        if name == 'handoff_preview':
-            data = preview(arguments, meta, data)
+        if not lightweight and not (arguments.get('thread_id') or meta.get('threadId') or meta.get('thread_id')):
+            raise ValueError('请选择源会话，不能按最近活跃时间代替当前聊天。')
+        data = source_status(arguments, meta, notify=lightweight, defer=name == 'handoff_defer')
+        if not lightweight and not (name == 'handoff_execute' and read_delivery_receipt(data['current'])):
+            data = preview(arguments, meta, data, for_execution=name == 'handoff_execute')
         if name == 'handoff_execute':
+            data['in_source_turn'] = (meta.get('threadId') or meta.get('thread_id')) == data['current']['id']
             data = execute(arguments, data)
         error = bool(data.get('error'))
     except Exception as exc:
@@ -1129,22 +1519,30 @@ def handle(name, arguments, meta):
 
 
 TOOLS = []
-for name, description in [('open_handoff_panel', '打开 Codex 会话交接面板'), ('handoff_status', '刷新会话健康状态'), ('handoff_defer', '设置或取消待交接标记'), ('handoff_preview', '生成六章节交接预览'), ('handoff_execute', '同项目创建新会话并入队交接文档'), ('handoff_progress', '核对交接完成状态')]:
+for name, description in [('open_handoff_panel', '打开 Codex 会话交接面板'), ('handoff_status', '刷新会话健康状态'), ('handoff_defer', '设置或取消待交接标记'), ('handoff_preview', '生成六章节交接预览'), ('handoff_execute', '同项目创建新会话并入队交接文档')]:
     properties = {'thread_id': {'type': 'string'}, 'max_turns': {'type': 'integer', 'minimum': 6, 'maximum': 10, 'default': 8}, 'custom_note': {'type': 'string'}}
-    properties.update(trigger_type={'type': 'string'}, excluded_attempts={'type': 'string'}, target_title={'type': 'string'})
-    metadata = {'ui': {'visibility': ['app'] if name in ('handoff_status', 'handoff_defer', 'handoff_progress') else ['app', 'model']}}
+    properties.update(trigger_type={'type': 'string'}, excluded_attempts={'type': 'string'},
+                      target_title={'type': 'string'}, source_token={'type': 'string'})
+    metadata = {'ui': {'visibility': ['app'] if name in ('handoff_status', 'handoff_defer') else ['app', 'model']}}
     if name == 'open_handoff_panel':
         metadata['ui']['resourceUri'] = URI
         metadata['openai/ui'] = {'entrypoints': [{'type': 'thread'}]}
     if name == 'handoff_execute':
+        properties.update(model={'type': 'string'}, reasoning_effort={'type': 'string', 'enum': list(EFFORTS)},
+                          source_checkpoint={'type': 'object'}, retry_only={'type': 'boolean', 'default': False})
         properties.update(target_title={'type': 'string'}, handoff_markdown={'type': 'string'})
     if name == 'handoff_defer':
-        properties['enabled'] = {'type': 'boolean', 'default': True}
+        properties['enabled'] = {'type':'boolean', 'default': True}
     TOOLS.append({'name': name, 'description': description, 'inputSchema': {'type': 'object', 'properties': properties, 'additionalProperties': False}, '_meta': metadata})
     if name not in ('handoff_execute', 'handoff_defer'):
         TOOLS[-1]['annotations'] = {'readOnlyHint': True, 'openWorldHint': False}
     if name == 'open_handoff_panel':
         TOOLS[-1]['title'] = '会话交接'
+TOOLS.append({'name': 'handoff_progress', 'description': '核对交接完成状态',
+              'inputSchema': {'type': 'object', 'properties': {'thread_id': {'type': 'string'}},
+                              'required': ['thread_id'], 'additionalProperties': False},
+              '_meta': {'ui': {'visibility': ['app', 'model']}},
+              'annotations': {'readOnlyHint': True, 'openWorldHint': False}})
 RESOURCE = {'uri': URI, 'name': '会话交接', 'mimeType': 'text/html;profile=mcp-app', '_meta': {'ui': {'prefersBorder': False}}}
 
 
@@ -1156,7 +1554,7 @@ def read_resource(uri):
 
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--deliver-and-archive']:
-        sys.exit(0 if finish_queued_handoff(*sys.argv[2:], archive=sys.argv[1] == '--deliver-and-archive') else 1)
+        sys.exit(0 if finish_queued_handoff(*sys.argv[2:], archive=True) else 1)
     if sys.argv[1:2] == ['--archive-after-delivery']:
         sys.exit(0 if archive_after_delivery(*sys.argv[2:]) else 1)
     StdioServer(TOOLS, handle, [RESOURCE], read_resource, server_name='codex-handoff').run()

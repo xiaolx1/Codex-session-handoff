@@ -35,6 +35,19 @@ internal sealed class HostSignal
         return new HostSignal { Window = window, Kind = "codex", Title = name, Client = client };
     }
 
+    internal bool StillShowingChat()
+    {
+        if (Kind != "codex") return true;
+        try
+        {
+            HostSignal current = FromWindow(Window);
+            if (current == null || current.Kind != Kind || !Native.IsWindowVisible(Window)) return false;
+            current.ReadChatTitle(AutomationElement.FromHandle(Window));
+            return string.Equals(current.Title, Title, StringComparison.Ordinal);
+        }
+        catch (Exception) { return false; }
+    }
+
     internal static bool ProjectShowsChat(string project, string title)
     {
         bool seen = false;
@@ -46,27 +59,8 @@ internal sealed class HostSignal
                 HostSignal host = FromWindow(window);
                 if (host == null || host.Kind != "codex") return true;
                 AutomationElement root = AutomationElement.FromHandle(window);
-                host.Title = "";
-                host.ReadChatTitle(root);
-                if (string.Equals((host.Title ?? "").Trim(), title, StringComparison.Ordinal))
-                {
-                    seen = true;
-                    return false;
-                }
-                Condition listName = new OrCondition(
-                    new PropertyCondition(AutomationElement.NameProperty, project + " 中的聊天"),
-                    new PropertyCondition(AutomationElement.NameProperty, "Chats in " + project));
-                var lists = root.FindAll(TreeScope.Descendants, new AndCondition(listName,
-                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.List)));
-                if (lists.Count != 1) return true;
-                var buttons = lists[0].FindAll(TreeScope.Descendants,
-                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
-                int matched = 0;
-                foreach (AutomationElement button in buttons)
-                {
-                    if (MatchesChatTitle(button.Current.Name, title)) matched++;
-                }
-                seen = matched == 1;
+                AutomationElement list = project == null ? RecentChats(root) : ProjectChats(root, project);
+                seen = FindProjectChat(list, title) != null;
             }
             catch (Exception) { }
             return !seen;
@@ -74,7 +68,46 @@ internal sealed class HostSignal
         return seen;
     }
 
-    internal static bool ArchiveProjectChat(string project, string title, bool allowHover)
+    private static AutomationElement RecentChats(AutomationElement root)
+    {
+        // A document header, editor text or unnamed list cannot prove sidebar membership.
+        Condition names = new OrCondition(
+            new PropertyCondition(AutomationElement.NameProperty, "最近"),
+            new PropertyCondition(AutomationElement.NameProperty, "最近聊天"),
+            new PropertyCondition(AutomationElement.NameProperty, "最近的聊天"),
+            new PropertyCondition(AutomationElement.NameProperty, "Recent"),
+            new PropertyCondition(AutomationElement.NameProperty, "Recent chats"));
+        var lists = root.FindAll(TreeScope.Descendants, new AndCondition(names,
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.List)));
+        return lists.Count == 1 ? lists[0] : null;
+    }
+
+    private static AutomationElement ProjectChats(AutomationElement root, string project)
+    {
+        Condition listName = new OrCondition(
+            new PropertyCondition(AutomationElement.NameProperty, project + " 中的聊天"),
+            new PropertyCondition(AutomationElement.NameProperty, "Chats in " + project));
+        var lists = root.FindAll(TreeScope.Descendants, new AndCondition(listName,
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.List)));
+        return lists.Count == 1 ? lists[0] : null;
+    }
+
+    private static AutomationElement FindProjectChat(AutomationElement list, string title)
+    {
+        if (list == null) return null;
+        var buttons = list.FindAll(TreeScope.Descendants,
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+        AutomationElement match = null;
+        foreach (AutomationElement button in buttons)
+        {
+            if (!MatchesChatTitle(button.Current.Name, title)) continue;
+            if (match != null) return null;
+            match = button;
+        }
+        return match;
+    }
+
+    internal static bool ArchiveProjectChat(string project, string title, string targetTitle, bool allowHover)
     {
         bool invoked = false;
         string diag = "no-codex-window";
@@ -86,26 +119,14 @@ internal sealed class HostSignal
                 HostSignal host = FromWindow(window);
                 if (host == null || host.Kind != "codex") return true;
                 AutomationElement root = AutomationElement.FromHandle(window);
-                Condition listName = new OrCondition(
-                    new PropertyCondition(AutomationElement.NameProperty, project + " 中的聊天"),
-                    new PropertyCondition(AutomationElement.NameProperty, "Chats in " + project));
-                var lists = root.FindAll(TreeScope.Descendants, new AndCondition(listName,
-                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.List)));
-                if (lists.Count != 1) { diag = "lists=" + lists.Count; return true; }
-                AutomationElement list = lists[0];
-                var buttons = list.FindAll(TreeScope.Descendants,
-                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
-                AutomationElement chatButton = null;
-                int matched = 0;
-                foreach (AutomationElement button in buttons)
+                AutomationElement list = ProjectChats(root, project);
+                AutomationElement chatButton = FindProjectChat(list, title);
+                AutomationElement target = FindProjectChat(list, targetTitle);
+                if (chatButton == null || target == null || Automation.Compare(chatButton, target))
                 {
-                    if (MatchesChatTitle(button.Current.Name, title))
-                    {
-                        chatButton = button;
-                        matched++;
-                    }
+                    diag = "project-chat-missing-or-ambiguous";
+                    return true;
                 }
-                if (matched != 1 || chatButton == null) { diag = "matched=" + matched; return true; }
                 AutomationElement row = RowContainer(chatButton, list);
                 AutomationElement archive = FindArchiveButton(row);
                 if (archive != null && InvokeElement(archive))
@@ -135,8 +156,15 @@ internal sealed class HostSignal
                     int hy = visible.Top + visible.Height / 2;
                     Native.SetCursorPos(hx, hy);
                     Thread.Sleep(240);
-                    archive = FindArchiveButton(row);
-                    if (archive == null) archive = FindArchiveButton(RowContainer(chatButton, list));
+                    list = ProjectChats(root, project);
+                    chatButton = FindProjectChat(list, title);
+                    target = FindProjectChat(list, targetTitle);
+                    if (chatButton == null || target == null || Automation.Compare(chatButton, target))
+                    {
+                        diag = "project-chat-changed";
+                        return true;
+                    }
+                    archive = FindArchiveButton(RowContainer(chatButton, list));
                     if (archive != null && InvokeElement(archive))
                     {
                         invoked = true;

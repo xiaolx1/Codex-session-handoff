@@ -95,6 +95,8 @@ def render_handoff_markdown(*, current_title='', conversation_id='', next_title=
     previous = previous or {}
     git = git_status if git_status is not None else collect_git_status(workspace_path)
     baseline = '等待压后读数' if health.get('awaiting_post_compaction') else health.get('post_compaction_input_tokens')
+    if baseline is None:
+        baseline = '未压缩' if not health.get('compaction_count') else '暂无读数'
     trigger = {'phase_close': '阶段收尾交接', 'early_stop': '提前止损交接',
                'post_compaction_high': '压后仍高建议交接', 'compaction_count': '累计压缩建议交接'}
     def quote(text):
@@ -118,34 +120,27 @@ def render_handoff_markdown(*, current_title='', conversation_id='', next_title=
         task[0] = re.sub(r'(?ms)^### 必读规则来源\n.*?(?=^### |\Z)', '', task[0]).rstrip()
     task.extend(['### 必读规则来源', '\n'.join('- ' + path for path in rule_paths) or '核对工作区内适用的规则文件。'])
 
-    current_evidence = [quote(turn['text']) for turn in turns if turn['role'] == 'assistant'][-3:]
-    if summary and not current_evidence:
-        current_evidence.append('### 来源会话最近摘要\n' + quote(summary))
-    current_progress = progress or ('\n\n'.join(current_evidence) if current_evidence else previous.get(2))
     decisions = ('### 已排除的方案、失败证据与下一步验证动作\n' + quote(excluded_attempts)
                  if excluded_attempts else previous.get(3))
-    check_lines = [line.strip() for turn in turns if turn['role'] == 'assistant' for line in turn['text'].splitlines()
-                   if re.search(r'测试|验证|编译|回归|\b(?:pytest|unittest|passed|failed)\b', line, re.I)]
-    if check_lines:
-        verification = ('### 来源会话报告的检查\n' + quote('\n'.join(check_lines[-12:]))
-                        + '\n\n核对上述检查的时间、对应版本与未验证项。')
-    else:
-        verification = previous.get(5) or '插件采集了工作区和来源会话记录。需核对执行过的检查、时间、对应代码版本、结果和未验证项。'
     earlier_next = re.sub(r'\n*以提交号、文件路径及验证结论引用代码。$', '', previous.get(6, ''))
-    next_step = (earlier_next if not latest_requirements and not current_evidence else '') or '核对当前任务的最新要求以及尚未验证的事项，确认停止位置后继续第一项未完成的工作。'
     references = '\n'.join('- ' + str(artifact) for artifact in artifacts)
+    # The Codex renderer passes the full source material to build_memory.
+    # Its marker differentiates generated input from an edited six-part handoff.
+    replies = [quote(t['text']) for t in turns if t['role'] == 'assistant']
+    material = progress or '\n\n'.join(replies) or previous.get(2, '')
+    if summary:
+        material = '### 来源会话最近摘要\n' + quote(summary) + '\n\n### 最近对话\n' + material
     sections = (
-        '\n\n'.join(filter(None, task)),
-        current_progress or '来源会话没有明确的进度记录。核对已完成、进行中、阻塞及当前停止位置。',
-        decisions or '核对最新进度中的当前方案、选择理由及仍适用的失败证据。',
+        '<!-- codex-source -->\n' + '\n\n'.join(filter(None, task)),
+        material,
+        decisions or '',
         f'端类型：{endpoint}\n项目路径/ID：{workspace_path or "未提供"} / {project_id}\n'
         f'触发交接类型：{trigger.get(trigger_type, "常规交接")}\n'
         f'健康指标：当前输入 {health.get("current_input_tokens")}，压后首次读数 {baseline}，累计压缩 {health.get("compaction_count", 0)} 次\n\n'
         + quote(collect_workspace_principles(workspace_path)) + '\n\n### Git 与工作树\n'
         + '```json\n' + json.dumps(git, ensure_ascii=False, indent=2) + '\n```',
-        verification,
-        next_step + ('\n\n### 参考材料\n' + references if references else '')
-        + '\n\n以提交号、文件路径及验证结论引用代码。',
+        previous.get(5, ''),
+        earlier_next + ('\n\n### 参考材料\n' + references if references else ''),
     )
     top = (f'# handoff.md\n\n任务标识：{task_id or conversation_id}\n来源会话：{current_title} / {conversation_id}\n'
            f'更新时间：{datetime.now().astimezone().isoformat()}\n对应代码版本：{git.get("head") or "未获取"}\n新会话名：{next_title}')
@@ -153,11 +148,12 @@ def render_handoff_markdown(*, current_title='', conversation_id='', next_title=
     return redact_secrets(top + '\n\n' + body + '\n\n' + takeover_instruction(next_title) + '\n')
 
 
-def takeover_instruction(title):
+def takeover_instruction(title, *, summary=False):
+    confirm = ('收到的任务状态、硬约束和第一步动作' if summary else '已接手并记住本地 handoff.md 路径')
     return (
         f'你已通过自动交接接手 {title}。'
         '首轮不要调用任何工具、不要读取外部文件、不要执行项目排查、测试或修改命令；'
-        '请先用 5 行以内简明确认已接手并记住本地 handoff.md 路径，然后等待用户下一步指令。'
+        f'请先用 5 行以内简明确认{confirm}，然后等待用户下一步指令。'
         '收到用户下一条正式指令后，再读取并按需更新本地 handoff.md。'
     )
 

@@ -2,44 +2,59 @@
 
 [中文](README.md) · English
 
-**The overlay docks next to the Codex prompt box.** Check context usage and open the handoff card without leaving the composer.
+**Hand off a task from the overlay next to the Codex composer.** When a long chat needs a fresh window, click **交接** and confirm to continue in a new chat in the same project.
+
+[Download for Windows x64 · v1.5.0](https://github.com/xiaolx1/Codex-session-handoff/releases/download/v1.5.0/Codex-session-handoff-v1.5.0-windows-x64.zip) · [Release notes](https://github.com/xiaolx1/Codex-session-handoff/releases/tag/v1.5.0)
 
 ![Handoff capsule and hover card beside the Codex prompt box (illustration)](docs/overlay-in-composer.png)
 
-A local Windows plugin for continuing a Codex Desktop task in a new chat. Before opening a new chat in the same project, the plugin saves a six-section `handoff.md` with the current requirements, progress, decisions, environment, verification results, and next action. The new chat reads that file to resume the work.
+## Install or update
 
-- **One file per task.** The first handoff creates it. Later handoffs read and update it.
-- **Automatic source-chat archiving.** The plugin verifies delivery and waits for the active turn in the source chat to finish.
-- **Optional prompt-bar overlay.** See context usage and compaction count at a glance. The hover card shows context guidance, the post-compaction baseline, cache reuse, and uncached input. Select **交接** to preview the handoff and choose a mode before confirming.
+Requires Windows x64, Codex Desktop, and Python 3.10+ on PATH. The ZIP includes a prebuilt overlay. No Git required. Open Codex Desktop at least once before installing.
 
-### Install and use
+**Option 1 · Ask Codex to install it**
 
-Requires Windows x64, Codex Desktop, and Python 3.10+ on PATH.
+Send this prompt to Codex, approve the installation when prompted, then restart Codex Desktop.
 
-**Option 1 — Install with AI.** Send the prompt below to Codex, approve any prompts, then restart Codex Desktop.
+> Please download the latest Windows x64 installer ZIP from https://github.com/xiaolx1/Codex-session-handoff/releases/latest, extract the entire archive, and run Install.cmd to install the plugin and launch the overlay.
 
-> Please download the latest Windows x64 ZIP from https://github.com/xiaolx1/Codex-session-handoff/releases/latest, extract the entire archive, and run Install.cmd to install the plugin and launch the overlay.
+**Option 2 · Run the one-click installer**
 
-**Option 2 — One-click installer.** Download the Windows x64 ZIP from the [GitHub Release](https://github.com/xiaolx1/Codex-session-handoff/releases/latest), extract the entire archive, double-click `Install.cmd`, then restart Codex Desktop.
+[Download the Windows x64 ZIP](https://github.com/xiaolx1/Codex-session-handoff/releases/download/v1.5.0/Codex-session-handoff-v1.5.0-windows-x64.zip), extract the entire archive, double-click `Install.cmd`, then restart Codex Desktop.
 
-The ZIP includes the prebuilt overlay and requires no Git. After installation, the overlay starts automatically when the current user signs in to Windows. Turn it off in **Settings → Apps → Startup**, or reopen it manually from **Codex Session Handoff** in the Start menu. Use the overlay context menu to mark a chat for later handoff or remove the marker.
+By default, the overlay starts when you sign in to Windows. Right-click the capsule and select **开机自启** to toggle this setting. To launch it manually, open **Codex Session Handoff** from the Start menu.
 
-If you already have a source checkout, run:
+## Your first handoff
+
+1. **Check context usage.** The capsule shows the percentage of context used and the number of compactions. Hover to see the post-compaction baseline, cache reuse, and uncached input. To flag a chat for later, right-click and select **标记待交接**. Select **取消待交接** to remove the reminder.
+2. **Check the source.** Click **交接** and review the source chat and proposed title, such as “Report export V1”. If several chats share a title, choose by project folder. Choose a regular handoff, a phase wrap-up, or an early stop to record failed attempts. Review the preview, then click **确认创建** to create the chat.
+3. **Resume work.** The new chat briefly confirms the goal, constraints, and next step, then waits for your instructions. Right-click the capsule and select **查看上次交接** to check progress. If **继续交接** appears, click it to retry in the same destination chat.
+
+You can also ask Codex to hand off the current task. To add a note, edit the handoff, or choose a different model, open the **会话交接** panel and expand **设置与 6 章节预览**.
+
+## How handoffs work in v1.5.0
+
+- **Keep current requirements in view.** Each task gets its own `handoff.md` on the first handoff. Later handoffs update the same file. Its six sections cover requirements, progress, decisions and failed attempts, environment, verification, and next steps. If the requested export format changes from CSV to XLSX, the brief keeps the current format and the supporting records preserve the original request.
+- **Carry over your settings.** The new chat inherits the source model and reasoning effort by default. It uses lower effort to acknowledge the summary, then restores the working setting.
+- **Archive after confirmation.** The plugin verifies the working folder, project, sidebar entry, and handoff files. It forwards late updates to the same destination. The source chat is archived only after the new chat acknowledges the handoff and any updates, and the source is idle.
+
+Files stay under `session-handoff/tasks/` in your local Codex data directory. Each task folder holds supporting records in `evidence/`, handoff snapshots in `snapshots/`, and previous versions in `history/` as the file is updated. The plugin redacts common key and token patterns when saving.
+
+<details>
+<summary>Install from source and run tests</summary>
+
+Run these PowerShell commands from the repository root. The overlay builds with the .NET Framework 4.x compiler included with Windows.
 
 ```powershell
+powershell -ExecutionPolicy Bypass -File .\overlay\build.ps1
 powershell -ExecutionPolicy Bypass -File .\scripts\install_codex.ps1
-```
-
-Reload Codex Desktop and open **会话交接** from a chat, or ask Codex for a handoff. To start the optional overlay, run:
-
-```powershell
 powershell -ExecutionPolicy Bypass -File .\overlay\start_overlay.ps1
 ```
 
-The overlay builds with the Windows .NET Framework 4.x compiler. Handoff files are stored locally under `session-handoff/tasks/` in the Codex data directory. The plugin redacts common credential patterns on save. You can review and edit the preview before handing off.
-
-## Tests
+Restart Codex Desktop to use the plugin. To run the automated tests, use the following command.
 
 ```powershell
 python -m unittest discover -s tests -v
 ```
+
+</details>

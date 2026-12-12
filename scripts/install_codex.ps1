@@ -7,6 +7,10 @@ $plugin = Join-Path $marketplace 'plugins\codex-handoff'
 $shared = Join-Path $plugin 'bin\shared'
 New-Item -ItemType Directory -Force -Path $shared | Out-Null
 Copy-Item -Path (Join-Path $repo 'shared\*.py') -Destination $shared -Force
+$probe = Join-Path $repo 'overlay\SessionHandoff-Overlay.exe'
+if (Test-Path -LiteralPath $probe -PathType Leaf) {
+    Copy-Item -LiteralPath $probe -Destination (Join-Path $plugin 'bin\SessionHandoff-Overlay.exe') -Force
+}
 
 $codexExecutable = $env:CODEX_CLI_PATH
 if (-not $codexExecutable) {

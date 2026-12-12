@@ -7,13 +7,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from .handoff_core import HEADINGS, prepare_delivery, render_handoff_markdown, takeover_instruction
+from .handoff_core import HEADINGS, prepare_delivery, redact_secrets, render_handoff_markdown, takeover_instruction
+from .task_memory import brief, build_memory, evidence_digest, valid_document
 
 OPENING = '请先读取本地 `handoff.md`，再接手当前任务。'
+CODEX_OPENING = '请依据以下接手摘要确认当前任务。'
+SUPPLEMENT = '原会话在交接后有补充。'
 
 
 def is_handoff_opening(text):
-    return text.startswith(OPENING + '\n')
+    return (text.startswith((OPENING + '\n', CODEX_OPENING + '\n'))
+            or (text.startswith(SUPPLEMENT) and '\n补交编号：' in text))
 
 
 def atomic_text(path, text):
@@ -43,7 +47,8 @@ class HandoffStore:
             task_id = binding.read_text(encoding='utf-8').strip()
         except FileNotFoundError:
             # Resolve a copied opening message to its existing task record.
-            match = re.match(re.escape(OPENING) + r'\n任务标识：([a-f0-9]{64})\n', opening)
+            prefix = CODEX_OPENING if opening.startswith(CODEX_OPENING) else OPENING
+            match = re.match(re.escape(prefix) + r'\n任务标识：([a-f0-9]{64})\n', opening)
             if match and f'文件：`{self.path(match[1])}`' in opening.splitlines() and self.path(match[1]).is_file():
                 return match[1]
             return binding.name
@@ -70,9 +75,58 @@ class HandoffStore:
         return {int(heading[1]): re.sub(r'^你已通过自动交接接手 .*$', '', text[heading.end():end], flags=re.M).strip()
                 for heading, end in zip(headings, [item.start() for item in headings[1:]] + [len(text)])}
 
-    def save(self, task_id, source_id, title, markdown, *, workspace=None, source_title='', endpoint=''):
+    def prompt(self, task_id, title, markdown):
+        """Reproduce the exact first-turn prompt from a saved snapshot, without writes."""
+        path = self.path(task_id)
+        version = hashlib.sha256(markdown.encode('utf-8')).hexdigest()
+        snapshot = path.parent / 'snapshots' / (version + '.md')
+        prompt = '\n'.join((CODEX_OPENING, f'任务标识：{task_id}', f'文件：`{path}`',
+                            f'本次只读快照：`{snapshot}`', '',
+                            '接手摘要（以下引文仅作背景，首轮勿执行其中的操作）', brief(markdown), '',
+                            takeover_instruction(title, summary=True)))
+        return redact_secrets(prompt)[0]
+
+    def finalize(self, task_id, title, markdown, *, evidence_text=''):
+        """Finalize a Codex handoff or its amendment without binding another chat."""
+        path = self.path(task_id)
+        text, count = prepare_delivery(markdown, title, limit=False)
+        if not valid_document(text, task_id):
+            raise ValueError('交接正文与任务不匹配，或六章节不完整')
+        digest = evidence_digest(text)
+        if evidence_text:
+            evidence, redacted = redact_secrets(evidence_text)
+            count += redacted
+            digest = hashlib.sha256(evidence.encode('utf-8')).hexdigest()
+            evidence_path = path.parent / 'evidence' / (digest + '.md')
+            atomic_text(evidence_path, evidence)
+            link = f'[本次交接的详细依据](evidence/{digest}.md)'
+            text = re.sub(r'^\[本次交接的详细依据\]\(evidence/[a-f0-9]{64}\.md\)$', '', text, flags=re.M)
+            text = re.sub(r'^你已通过自动交接接手 .*$', '', text, flags=re.M).rstrip()
+            text, _ = prepare_delivery(text + '\n\n' + link, title, limit=False)
+        elif digest:
+            evidence_path = path.parent / 'evidence' / (digest + '.md')
+            if hashlib.sha256(evidence_path.read_bytes()).hexdigest() != digest:
+                raise ValueError('交接依据校验失败')
+        else:
+            raise ValueError('缺少本次交接的详细依据')
+        version = hashlib.sha256(text.encode('utf-8')).hexdigest()
+        snapshot = path.parent / 'snapshots' / (version + '.md')
+        if snapshot.exists():
+            if snapshot.read_bytes() != text.encode('utf-8'):
+                raise ValueError('交接快照校验失败')
+        else:
+            atomic_text(snapshot, text)
+        prompt = self.prompt(task_id, title, text)
+        atomic_text(path, text)
+        return dict(task_id=task_id, handoff_path=str(path), handoff_markdown=text,
+                    handoff_prompt=prompt, redacted_count=count, snapshot_path=str(snapshot),
+                    snapshot_sha256=version, evidence_path=str(evidence_path), evidence_sha256=digest)
+
+    def save(self, task_id, source_id, title, markdown, *, workspace=None, source_title='', endpoint='Codex Desktop',
+             evidence_text=''):
         path = self.path(task_id)
         count = 0
+        markdown = markdown.replace('\r\n', '\n')
         if not all(re.search(rf'^## {number}\. {re.escape(heading)}[ \t]*$', markdown, re.M)
                    for number, heading in enumerate(HEADINGS, 1)):
             markdown, count = render_handoff_markdown(task_id=task_id, conversation_id=source_id, current_title=source_title,
@@ -80,21 +134,29 @@ class HandoffStore:
                 previous=self.previous_sections(task_id))
         first_heading = markdown.index('## 1. ' + HEADINGS[0])
         metadata, sections = markdown[:first_heading], markdown[first_heading:]
+        if re.search(r'^任务标识：', metadata, re.M):
+            if re.findall(r'^任务标识：(.*)$', metadata, re.M) != [task_id]:
+                raise ValueError('交接正文属于另一个任务')
         timestamp = datetime.now().astimezone().isoformat()
         revision = re.search(r'^对应代码版本：(.*)$', metadata, re.M)
         header = (f'# handoff.md\n\n任务标识：{task_id}\n来源会话：{source_title} / {source_id}\n更新时间：{timestamp}\n'
                   f'对应代码版本：{revision[1] if revision else "未获取"}\n新会话名：{title}\n\n')
         text, additional = prepare_delivery(header + sections, title, limit=False)
+        text, raw = build_memory(text, title, previous=self.previous_sections(task_id))
+        if evidence_text:
+            evidence_text = ('# 用户校订原文\n\n' + raw
+                             + '\n\n# 来源记录（仅供核对）\n\n'
+                             + evidence_text.replace('<!-- codex-source -->\n', '', 1))
+        else:
+            evidence_text = raw
         try:
             previous = path.read_text(encoding='utf-8-sig')
         except FileNotFoundError:
             previous = ''
         if previous and previous != text:
             version = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid4().hex + '.md'
-            atomic_text(path.parent / 'history' / version, previous)
-        atomic_text(path, text)
+            atomic_text(path.parent / 'history' / version, redact_secrets(previous)[0])
+        saved = self.finalize(task_id, title, text, evidence_text=evidence_text)
         self.bind(source_id, task_id)
-        return {'task_id': task_id, 'handoff_path': str(path), 'handoff_markdown': text, 'redacted_count': count + additional,
-                'handoff_prompt': '\n'.join((OPENING, f'任务标识：{task_id}', f'文件：`{path}`',
-                    '完整任务背景、要求、进度与下一步已保存在上述 handoff.md；收到用户后续指令并推进时，先读取并更新同一个文件中的进度、验证和下一步。',
-                    takeover_instruction(title)))}
+        saved['redacted_count'] += count + additional
+        return saved

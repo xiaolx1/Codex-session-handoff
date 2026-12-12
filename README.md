@@ -2,44 +2,59 @@
 
 中文 · [English](README.en.md)
 
-**浮窗停靠在 Codex 输入框旁，一键完成会话交接。** 无需切换界面，写任务时就能看到上下文占用、打开交接卡。
+**浮窗停靠在 Codex 输入框旁，一键完成会话交接。** 长任务需要换窗时，点「交接」并确认，新会话就能在原项目里接着做。
+
+[下载 Windows x64 安装包 · v1.5.0](https://github.com/xiaolx1/Codex-session-handoff/releases/download/v1.5.0/Codex-session-handoff-v1.5.0-windows-x64.zip) · [查看发行说明](https://github.com/xiaolx1/Codex-session-handoff/releases/tag/v1.5.0)
 
 ![Codex 输入框旁的交接胶囊和悬停卡（示意图）](docs/overlay-in-composer.png)
 
-这是一个 Windows 上的 Codex Desktop 本地插件。长任务要换窗时，原会话先保存六章 `handoff.md`，然后在同一项目里创建带版本号的新会话，例如 `项目 V1`。新会话从文件读取当前要求、进度、关键决定、运行环境、验证结果和下一步。
+## 安装或更新
 
-- **同一个任务一直用同一个文件。** 首次交接建档，后续读取并更新原文件。不同任务各有独立文件。
-- **交接确认后归档原会话。** 插件核对交接指令已送达，并等待原会话当前回合结束。
-- **可选输入栏浮窗。** 胶囊显示上下文占用和压缩次数。悬停卡显示水位建议、压后基线、缓存复用与新增输入。点击「交接」打开确认卡，可预览并选择常规、阶段收尾或提前止损。
+需要 Windows x64、Codex Desktop 和已加入 PATH 的 Python 3.10 或以上版本。安装包自带编译好的浮窗，无需 Git。请先打开一次 Codex Desktop。
 
-### 安装与使用
+**方式一 · 让 AI 安装**
 
-需要 Windows x64、Codex Desktop 和已加入 PATH 的 Python 3.10 或以上。
+把下面这段话发给 Codex，按提示确认，安装后重启 Codex Desktop。
 
-**方式一：用 AI 安装。** 把下面这句话发给 Codex，按提示确认，然后重启 Codex Desktop。
+> 请从 https://github.com/xiaolx1/Codex-session-handoff/releases/latest 下载最新的 Windows x64 安装包，完整解压后运行 Install.cmd，帮我安装插件并启动浮窗。
 
-> 请从 https://github.com/xiaolx1/Codex-session-handoff/releases/latest 下载最新的 Windows x64 ZIP，完整解压后运行 Install.cmd，帮我安装并启动浮窗。
+**方式二 · 一键脚本安装**
 
-**方式二：一键脚本安装。** 在 [GitHub Release](https://github.com/xiaolx1/Codex-session-handoff/releases/latest) 下载 Windows x64 ZIP，完整解压，双击 `Install.cmd`，然后重启 Codex Desktop。
+[下载 Windows x64 ZIP](https://github.com/xiaolx1/Codex-session-handoff/releases/download/v1.5.0/Codex-session-handoff-v1.5.0-windows-x64.zip)，完整解压，双击 `Install.cmd`，然后重启 Codex Desktop。
 
-下载版含编译好的浮窗，无需 Git。安装后，浮窗会在当前用户登录 Windows 时自动启动。可以在 Windows「设置 → 应用 → 启动」关闭自启动，也可以从开始菜单打开 **Codex Session Handoff** 手动启动。想稍后处理时，右键选择「标记待交接」，再点一次可撤销。
+安装后，浮窗默认在当前用户登录 Windows 时启动。右键点击胶囊，选择「开机自启」即可切换。要手动启动，请在开始菜单打开 **Codex Session Handoff**。
 
-若你已克隆源码，也可以在仓库目录运行：
+## 第一次交接
+
+1. **查看状态。** 胶囊显示上下文占用百分比和累计压缩次数。悬停可查看压后基线、缓存复用和新增输入。想稍后处理，可以右键选择「标记待交接」，随时可用「取消待交接」撤销提醒。
+2. **确认来源。** 点「交接」，核对原会话和新标题，例如「报表导出 V1」。遇到同名聊天时，按项目目录选择。按需选择「常规」「阶段收尾」或「提前止损」，预览后点「确认创建」。
+3. **继续工作。** 新会话先简短确认任务目标、硬约束和下一步，等待你的指令。要回看进度，右键选择「查看上次交接」。如果出现「继续交接」，点它即可在同一新会话续办。
+
+也可以直接在聊天里说「一键交接」。想补充备注、编辑交接正文或单独指定模型时，打开「会话交接」面板，展开「设置与 6 章节预览」。
+
+## v1.5.0 的交接方式
+
+- **保留当前要求。** 每项任务有独立的 `handoff.md`，首次创建，之后沿用。六章分别记录有效要求、停止位置、关键决定与失败记录、环境、验证状态和下一步。比如导出格式从 CSV 改为 XLSX，正文保留当前格式，原始要求可在详细记录中追溯。
+- **沿用工作设置。** 默认继承原会话的模型和推理强度。首轮用较低推理强度确认摘要，继续工作时恢复工作档位。
+- **确认后归档。** 插件核对工作目录、项目和侧栏中的新会话，验证交接文件并等待新会话确认接手。若原会话又有补充，会发给同一个新会话。确认送达且原会话空闲后才自动归档。
+
+交接文件保存在本机 Codex 数据目录下的 `session-handoff/tasks/`。每个任务目录还包含详细依据 `evidence/`、交接快照 `snapshots/` 和后续更新时保存的历史版本 `history/`。保存时会自动脱敏常见密钥和令牌。
+
+<details>
+<summary>从源码安装与运行测试</summary>
+
+在仓库根目录用 PowerShell 运行以下命令。源码版浮窗使用 Windows 自带的 .NET Framework 4.x 编译器构建。
 
 ```powershell
+powershell -ExecutionPolicy Bypass -File .\overlay\build.ps1
 powershell -ExecutionPolicy Bypass -File .\scripts\install_codex.ps1
-```
-
-重载 Codex Desktop 后，在聊天里打开「会话交接」，或直接说「一键交接」。要启用输入栏浮窗，运行：
-
-```powershell
 powershell -ExecutionPolicy Bypass -File .\overlay\start_overlay.ps1
 ```
 
-浮窗使用 Windows 自带的 .NET Framework 4.x 编译器构建。交接文件保存在本机 Codex 数据目录下的 `session-handoff/tasks/`，保存时会脱敏常见密钥和令牌。交接前可以检查并修改预览。
-
-## 测试
+重启 Codex Desktop 即可使用插件。运行自动化测试请使用以下命令。
 
 ```powershell
 python -m unittest discover -s tests -v
 ```
+
+</details>
