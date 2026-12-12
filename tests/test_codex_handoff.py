@@ -455,6 +455,8 @@ class CodexTests(unittest.TestCase):
         shutil.copytree(ROOT / 'shared', installed / 'bin/shared', ignore=shutil.ignore_patterns('__pycache__'), dirs_exist_ok=True)
         result = self.mcp([('initialize', {}), ('tools/call', {'name': 'handoff_preview', 'arguments': {'thread_id': 'source'}})], plugin=installed)
         self.assertEqual(result[0]['serverInfo']['name'], 'codex-handoff')
+        manifest = json.loads((installed / '.codex-plugin/plugin.json').read_text(encoding='utf-8'))
+        self.assertEqual(result[0]['serverInfo']['version'], manifest['version'])
         self.assertFalse(result[1]['isError'])
 
     def test_large_handoff_stays_in_file_without_cli_truncation(self):

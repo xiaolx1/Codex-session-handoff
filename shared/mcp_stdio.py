@@ -4,17 +4,19 @@ import sys
 
 
 class StdioServer:
-    def __init__(self, tools, handler, resources=(), reader=None, server_name='session-handoff'):
+    def __init__(self, tools, handler, resources=(), reader=None, server_name='session-handoff',
+                 server_version='1.0.0'):
         self.tools, self.handler = tools, handler
         self.resources, self.reader = list(resources), reader
         self.server_name = server_name
+        self.server_version = server_version
 
     def dispatch(self, request):
         method, params = request.get('method'), request.get('params', {})
         if method == 'initialize':
             return {'protocolVersion': params.get('protocolVersion', '2025-03-26'),
                     'capabilities': {'tools': {}, 'resources': {}},
-                    'serverInfo': {'name': self.server_name, 'version': '1.0.0'}}
+                    'serverInfo': {'name': self.server_name, 'version': self.server_version}}
         if method == 'ping': return {}
         if method == 'tools/list': return {'tools': self.tools}
         if method == 'tools/call':

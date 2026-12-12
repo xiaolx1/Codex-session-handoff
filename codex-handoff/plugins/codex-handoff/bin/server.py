@@ -1557,4 +1557,5 @@ if __name__ == '__main__':
         sys.exit(0 if finish_queued_handoff(*sys.argv[2:], archive=True) else 1)
     if sys.argv[1:2] == ['--archive-after-delivery']:
         sys.exit(0 if archive_after_delivery(*sys.argv[2:]) else 1)
-    StdioServer(TOOLS, handle, [RESOURCE], read_resource, server_name='codex-handoff').run()
+    StdioServer(TOOLS, handle, [RESOURCE], read_resource, server_name='codex-handoff',
+                server_version=VERSION).run()
