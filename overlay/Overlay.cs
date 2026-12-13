@@ -23,12 +23,14 @@ internal sealed class Overlay : FloatingCard
     private Dock dock;
     private DateTime anchorAt, nextProbe, nextStatus, confirmOpenedAt, hoverAt, nextLampPaint, nextArchiveSweep;
     private bool probing, fetching, hovering, checkingSource, changingMarker, sweepingArchives, selecting;
+    private bool awaitingStableTitle;
     private IntPtr hostWindow;
+    private long chatRevision;
     private Dictionary<string, object> snapshot;
-    private Dictionary<string, object> lastHandoff;
     private HoverCard hover;
     private HoverCard fadingHover;
     private ConfirmCard confirm;
+    private Dictionary<string, object> lastHandoff;
 
     private Overlay(Bridge bridge) : base(true)
     {
@@ -205,10 +207,11 @@ internal sealed class Overlay : FloatingCard
             }
             finally { probing = false; }
             if (IsDisposed || foreground != hostWindow || (foreground != Native.GetForegroundWindow() && confirm == null)) return;
-            if (candidate != null && candidate.Host.Client == Native.ClientBounds(foreground))
+            if (candidate != null && candidate.Host.Client == Native.ClientBounds(foreground) && AcceptTitleProbe(candidate.Host))
             {
-                if (dock == null || dock.Host.Title != candidate.Host.Title)
+                if (dock == null || !dock.Host.SameChat(candidate.Host))
                 {
+                    chatRevision++;
                     UpdateStatus(null);
                     nextStatus = DateTime.MinValue;
                     if (confirm != null && !confirm.Creating && !confirm.KeepOpenOnSwitch) confirm.Close();
@@ -226,7 +229,22 @@ internal sealed class Overlay : FloatingCard
                 if (!Visible) { Show(); Invalidate(); }
             }
         }
-        if (dock != null && !fetching && DateTime.UtcNow >= nextStatus) RefreshStatus();
+        if (dock != null && !awaitingStableTitle && !fetching && DateTime.UtcNow >= nextStatus) RefreshStatus();
+    }
+
+    private bool AcceptTitleProbe(HostSignal candidate)
+    {
+        // Wait one more probe before replacing a known title with an empty navigation sample.
+        if (!awaitingStableTitle && dock != null && candidate.Kind == "codex" &&
+            string.IsNullOrEmpty(candidate.Title) && !string.IsNullOrEmpty(dock.Host.Title))
+        {
+            awaitingStableTitle = true;
+            chatRevision++;
+            nextStatus = DateTime.MinValue;
+            return false;
+        }
+        awaitingStableTitle = false;
+        return true;
     }
 
     private static string lastDiagText;
@@ -234,7 +252,8 @@ internal sealed class Overlay : FloatingCard
     {
         try
         {
-            string line = string.Format("host={0} dock={1} bounds={2} err={3}", host == null ? "none" : host.Kind,
+            string line = string.Format("host={0} dock={1} bounds={2} err={3}",
+                host == null ? "none" : host.Kind,
                 found == null ? "null" : (found.Compact ? "compact" : "wide"),
                 found == null ? "-" : found.Bounds.ToString(), err ?? "-");
             if (line == lastDiagText) return;
@@ -252,6 +271,8 @@ internal sealed class Overlay : FloatingCard
 
     private void ClearDock()
     {
+        chatRevision++;
+        awaitingStableTitle = false;
         dock = null;
         snapshot = null;
         HideHover();
@@ -265,51 +286,74 @@ internal sealed class Overlay : FloatingCard
     private async Task DeferHandoff()
     {
         string id = OverlayAppearance.Text(snapshot, "id");
-        if (dock == null || !CanExecute || changingMarker || selecting) return;
-        changingMarker = true;
+        if (dock == null || awaitingStableTitle || !CanExecute || changingMarker || selecting || id.Length == 0) return;
         HostSignal source = dock.Host;
         string sourceToken = OverlayAppearance.Text(snapshot, "source_token");
+        if (sourceToken.Length == 0) return;
+        changingMarker = true;
+        long revision = chatRevision;
+        string command = ManualPending ? "undefer" : "defer";
+        var arguments = new List<string> { command, "--host", source.Kind, "--id=" + id,
+            "--source-token=" + sourceToken };
+        Bridge.AddTitleArguments(arguments, source, snapshot);
         Dictionary<string, object> result;
         try
         {
-            if (sourceToken.Length == 0 || !await StillCurrent(source)) return;
-            string command = ManualPending ? "undefer" : "defer";
-            result = await Task.Run(delegate { return bridge.Command(new[] { command, "--host", source.Kind, "--id=" + id,
-                "--source-token=" + sourceToken }); });
+            bool unchanged = await Task.Run(delegate { return source.StillShowingChat(); });
+            if (!unchanged || !CurrentChat(source, revision))
+            {
+                nextStatus = DateTime.MinValue;
+                return;
+            }
+            result = await Task.Run(delegate
+            {
+                var status = bridge.Command(arguments);
+                return source.StillShowingChat() ? status : null;
+            });
         }
         catch (Exception)
         {
             result = new Dictionary<string, object> { { "message", "无法保存待交接状态，可从右键菜单重试" } };
         }
         finally { changingMarker = false; }
-        if (!IsDisposed && dock != null && dock.Host.Window == source.Window && dock.Host.Title == source.Title)
+        if (result == null || !CurrentChat(source, revision)) return;
+        if (OverlayAppearance.Text(result, "ok") == "True") UpdateStatus(result);
+        else if (snapshot != null)
         {
-            if (OverlayAppearance.Text(result, "ok") == "True") UpdateStatus(result);
-            else if (snapshot != null)
-            {
-                var updated = new Dictionary<string, object>(snapshot);
-                updated["message"] = OverlayAppearance.Text(result, "message");
-                UpdateStatus(updated);
-            }
-            nextStatus = DateTime.MinValue;
+            var updated = new Dictionary<string, object>(snapshot);
+            updated["message"] = OverlayAppearance.Text(result, "message");
+            UpdateStatus(updated);
         }
+        nextStatus = DateTime.MinValue;
+    }
+
+    private bool CurrentChat(HostSignal source, long revision)
+    {
+        return !IsDisposed && dock != null && !awaitingStableTitle && chatRevision == revision && dock.Host.SameChat(source);
     }
 
     private async void RefreshStatus()
     {
+        if (dock == null || awaitingStableTitle) return;
         fetching = true;
         nextStatus = DateTime.UtcNow.AddSeconds(5);
         HostSignal source = dock.Host;
+        long revision = chatRevision;
         var previous = snapshot;
         try
         {
-            Dictionary<string, object> result = await Task.Run(delegate { return bridge.Status(source); });
-            if (dock == null || dock.Host.Window != source.Window || dock.Host.Title != source.Title || IsDisposed) return;
-            if (ReferenceEquals(previous, snapshot)) UpdateStatus(result);
+            Dictionary<string, object> result = await Task.Run(delegate
+            {
+                var status = bridge.Status(source);
+                return source.StillShowingChat() ? status : null;
+            });
+            if (!CurrentChat(source, revision)) return;
+            if (result == null) nextStatus = DateTime.MinValue;
+            else if (ReferenceEquals(previous, snapshot)) UpdateStatus(result);
         }
         catch (Exception)
         {
-            if (dock != null && dock.Host.Window == source.Window && dock.Host.Title == source.Title)
+            if (CurrentChat(source, revision))
             {
                 if (ReferenceEquals(previous, snapshot))
                     UpdateStatus(new Dictionary<string, object> { { "message", "无法读取会话状态，右键可刷新" } });
@@ -407,50 +451,6 @@ internal sealed class Overlay : FloatingCard
         hover.Reveal();
     }
 
-    private async Task<bool> StillCurrent(HostSignal source)
-    {
-        bool unchanged = await Task.Run(delegate { return source.StillShowingChat(); });
-        return !IsDisposed && unchanged && dock != null && Native.GetForegroundWindow() == source.Window &&
-               dock.Host.Window == source.Window && dock.Host.Title == source.Title;
-    }
-
-    private async void OpenConfirm(string mode, bool preview)
-    {
-        if (confirm != null)
-        {
-            if (confirm.ClosingVisually || (!confirm.Visible && dock != null && confirm.IsAnchoredTo(dock.Host)))
-                confirm.Reveal();
-            else if (confirm.Visible && !confirm.Creating) confirm.Dismiss();
-            return;
-        }
-        if (dock == null || checkingSource || changingMarker || selecting) return;
-        if (OverlayAppearance.Text(snapshot, "resolution") == "choose")
-        {
-            PickSource(mode, preview);
-            return;
-        }
-        if (!CanExecute)
-        {
-            nextStatus = DateTime.MinValue;
-            if (!fetching) RefreshStatus();
-            UpdateHover();
-            return;
-        }
-        HostSignal source = dock.Host;
-        checkingSource = true;
-        try { if (!await StillCurrent(source)) { nextProbe = DateTime.MinValue; return; } }
-        catch (Exception) { return; }
-        finally { checkingSource = false; }
-        if (!CanExecute || confirm != null) return;
-        ShowConfirmation(snapshot, mode, preview);
-    }
-
-    private void OpenLastHandoff()
-    {
-        if (dock != null && lastHandoff != null && confirm == null)
-            ShowConfirmation(lastHandoff, "regular", false);
-    }
-
     private async void StartArchiveSweep()
     {
         if (sweepingArchives) return;
@@ -482,19 +482,110 @@ internal sealed class Overlay : FloatingCard
         catch (Exception) { }
     }
 
+    private void OpenLastHandoff()
+    {
+        if (dock == null || dock.Host.Kind != "codex" || confirm != null || lastHandoff == null) return;
+        ShowConfirmation(lastHandoff, "regular", false);
+    }
+
+    private async void OpenConfirm(string mode, bool preview)
+    {
+        if (confirm != null)
+        {
+            if (dock != null && confirm.IsAnchoredTo(dock.Host) && (confirm.ClosingVisually || !confirm.Visible))
+                confirm.Reveal();
+            else if (confirm.Visible && !confirm.Creating) confirm.Dismiss();
+            return;
+        }
+        if (dock == null || awaitingStableTitle || selecting || checkingSource || changingMarker) return;
+        if (dock.Host.Kind == "codex" && OverlayAppearance.Text(snapshot, "resolution") == "choose")
+        {
+            PickSource(mode, preview);
+            return;
+        }
+        if (!CanExecute)
+        {
+            nextStatus = DateTime.MinValue;
+            if (!fetching) RefreshStatus();
+            return;
+        }
+        HostSignal original = dock.Host;
+        long originalRevision = chatRevision;
+        checkingSource = true;
+        try
+        {
+            if (!await Task.Run(delegate { return original.StillShowingChat(); }) ||
+                !CurrentChat(original, originalRevision) || Native.GetForegroundWindow() != original.Window)
+            {
+                nextProbe = DateTime.MinValue;
+                return;
+            }
+        }
+        catch (Exception) { return; }
+        finally { checkingSource = false; }
+        if (!CanExecute || confirm != null) return;
+        string id = OverlayAppearance.Text(snapshot, "id");
+        var cached = OverlayAppearance.Map(lastHandoff, "delivery");
+        if (!preview && mode == "regular" && dock.Host.Kind == "codex" &&
+            OverlayAppearance.Text(cached, "source_id") == id &&
+            OverlayAppearance.Text(cached, "ok") == "True" &&
+            OverlayAppearance.Text(cached, "ready") == "False")
+        {
+            HostSignal host = dock.Host;
+            long revision = chatRevision;
+            selecting = true;
+            Dictionary<string, object> progress = null;
+            bool unchanged = false;
+            bool progressFailed = false;
+            try
+            {
+                progress = await Task.Run(delegate
+                {
+                    try { return bridge.Command(new[] { "progress", "--host", "codex" }); }
+                    finally { unchanged = host.StillShowingChat(); }
+                });
+            }
+            catch (Exception) { progressFailed = true; }
+            finally { selecting = false; }
+            if (!CurrentChat(host, revision) || confirm != null || Native.GetForegroundWindow() != host.Window ||
+                OverlayAppearance.Text(snapshot, "id") != id) return;
+            if (progressFailed || OverlayAppearance.Text(progress, "ok") != "True")
+            {
+                notices.Show("暂时读不到交接进度，请稍后重试。", this, 3000);
+                return;
+            }
+            if (!unchanged) return;
+            if (OverlayAppearance.Text(progress, "ok") == "True" &&
+                OverlayAppearance.Text(progress, "source_id") == id)
+            {
+                var recovered = new Dictionary<string, object>(snapshot);
+                recovered["delivery"] = progress;
+                lastHandoff = recovered;
+                if (OverlayAppearance.Text(progress, "ready") == "False")
+                {
+                    ShowConfirmation(recovered, mode, false);
+                    return;
+                }
+            }
+        }
+        ShowConfirmation(snapshot, mode, preview);
+    }
+
     private void PickSource(string mode, bool preview)
     {
         System.Collections.IList rows = OverlayAppearance.List(snapshot, "candidates");
         if (rows == null || rows.Count == 0) return;
         HideHover();
         foreach (ToolStripItem old in sources.Items.Cast<ToolStripItem>().ToArray()) old.Dispose();
-        sources.Items.Add("选择源会话  ·  请核对项目目录").Enabled = false;
+        sources.Items.Add("选择原会话（请核对目录）").Enabled = false;
         sources.Items.Add(new ToolStripSeparator());
         HostSignal host = dock.Host;
+        long revision = chatRevision;
         foreach (object entry in rows)
         {
             var candidate = entry as Dictionary<string, object>;
             string id = OverlayAppearance.Text(candidate, "id");
+            if (id.Length == 0) continue;
             string cwd = OverlayAppearance.Text(candidate, "cwd");
             string name = OverlayAppearance.Text(candidate, "display_title");
             string suffix = id.Substring(Math.Max(0, id.Length - 8));
@@ -504,6 +595,8 @@ internal sealed class Overlay : FloatingCard
                 stamp = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(updated).ToLocalTime().ToString("MM-dd HH:mm") + "  ·  ";
             string label = name.Length > 28 ? name.Substring(0, 27) + "…" : name;
             string path = cwd.Length > 36 ? "…" + cwd.Substring(cwd.Length - 35) : cwd;
+            if (label.Length == 0) label = "未命名会话";
+            if (path.Length == 0) path = "目录未知";
             var item = sources.Items.Add((label + "  ·  " + path + "  ·  " + stamp + suffix).Replace("&", "&&"));
             item.ToolTipText = name + "\n" + cwd + "\n" + id;
             item.Click += async delegate
@@ -511,20 +604,23 @@ internal sealed class Overlay : FloatingCard
                 selecting = true;
                 try
                 {
-                    var result = await Task.Run(delegate { return bridge.Command(new[] { "status", "--host", "codex", "--id=" + id }); });
-                    if (IsDisposed || dock == null || dock.Host.Window != host.Window ||
-                        dock.Host.Title != host.Title || Native.GetForegroundWindow() != host.Window) return;
+                    var result = await Task.Run(delegate
+                    {
+                        var status = bridge.Command(new[] { "status", "--host", "codex", "--id=" + id });
+                        return host.StillShowingChat() ? status : null;
+                    });
+                    if (result == null || !CurrentChat(host, revision) || Native.GetForegroundWindow() != host.Window) return;
                     if (OverlayAppearance.Text(result, "id") != id || OverlayAppearance.Text(result, "cwd") != cwd ||
                         OverlayAppearance.Text(result, "project_id") != OverlayAppearance.Text(candidate, "project_id") ||
                         OverlayAppearance.Text(result, "title") != name)
                     {
-                        notices.Show("来源已变化，请重新选择", this, 3000);
+                        notices.Show("原会话已变化，请重新选择。", this, 3000);
                         nextStatus = DateTime.MinValue;
                         return;
                     }
                     ShowConfirmation(result, mode, preview);
                 }
-                catch (Exception) { if (!IsDisposed && Visible) notices.Show("无法核对源会话，请重试", this, 3000); }
+                catch (Exception) { if (!IsDisposed && Visible) notices.Show("无法核对原会话，请重试。", this, 3000); }
                 finally { selecting = false; }
             };
         }
@@ -620,7 +716,9 @@ internal sealed class Bridge : IDisposable
                     StopStatus();
                     statusProcess = Start(new[] { "serve-status" }, true);
                 }
-                string request = new JavaScriptSerializer().Serialize(new { host = host.Kind, title = host.Title });
+                var requestData = new Dictionary<string, object> { { "host", host.Kind }, { "title", host.Title } };
+                if (host.Kind == "codex") requestData.Add("chat_header", host.ChatHeader);
+                string request = new JavaScriptSerializer().Serialize(requestData);
                 // Stream ASCII JSON so redirected stdin is independent of the Windows code page.
                 StringBuilder ascii = new StringBuilder();
                 foreach (char c in request) ascii.Append(c > 127 ? string.Format("\\u{0:x4}", (int)c) : c.ToString());
@@ -632,6 +730,13 @@ internal sealed class Bridge : IDisposable
             }
             catch { StopStatus(); throw; }
         }
+    }
+
+    internal static void AddTitleArguments(List<string> args, HostSignal host, Dictionary<string, object> source)
+    {
+        if (host.Kind != "codex" || OverlayAppearance.Text(source, "resolution") != "title") return;
+        args.Add("--host-title=" + host.Title);
+        if (host.ChatHeader) args.Add("--chat-header");
     }
 
     internal Dictionary<string, object> Command(IEnumerable<string> args)
@@ -665,10 +770,12 @@ internal sealed class Bridge : IDisposable
 
 internal sealed class ConfirmCard : HandoffCard
 {
+    private const int ContentWidth = 348;
     private readonly Dock anchor;
     private readonly Dictionary<string, object> source;
     private readonly Bridge bridge;
-    private readonly Label evidenceLabel, feedback;
+    private readonly Label evidenceLabel, feedback, titleLabel, modeLabel, targetLabel, originLabel, pathLabel;
+    private readonly ToolTip details = new ToolTip();
     private readonly TextBox title, evidence;
     private readonly Panel evidenceFrame, modes;
     private readonly CardButton execute, preview, cancel, retry, regularMode, phaseMode, earlyMode;
@@ -676,50 +783,70 @@ internal sealed class ConfirmCard : HandoffCard
     private Form previewWindow;
     private readonly System.Windows.Forms.Timer progressTimer;
     private bool checkingProgress, progressComplete, openOnDelivery;
-    private string mode, url;
-    private bool delivered;
-    internal bool Busy { get; private set; }
-    internal bool Creating { get; private set; }
-    internal bool KeepOpenOnSwitch { get { return delivered && !progressComplete; } }
     internal event Action<Dictionary<string, object>> DeliveryResult;
-    internal bool IsAnchoredTo(HostSignal host) { return anchor.Host.Window == host.Window && anchor.Host.Title == host.Title; }
+    private string mode, url;
+    private bool delivered, submitting;
+    internal bool Busy { get; private set; }
+    internal bool Creating { get { return submitting; } }
+    internal bool IsAnchoredTo(HostSignal host) { return anchor.Host.SameChat(host); }
+    internal bool KeepOpenOnSwitch { get { return delivered && !progressComplete; } }
 
-    internal ConfirmCard(Dock anchor, Dictionary<string, object> source, Bridge bridge, string mode) : base(anchor, false)
+    internal ConfirmCard(Dock anchor, Dictionary<string, object> source, Bridge bridge, string mode) : base(anchor, false, 486)
     {
         this.anchor = anchor;
         this.source = source;
         this.bridge = bridge;
-        Panel titleFrame = InputFrame(OverlayAppearance.Text(source, "next_title"), "新会话标题", false, out title);
-        Controls.Add(titleFrame);
-        Arrange(titleFrame, 16, 68, 312, 32);
+        string origin = OverlayAppearance.Text(source, "title");
+        string path = OverlayAppearance.Text(source, "cwd");
+        string resolution = OverlayAppearance.Text(source, "resolution");
+        string originHint = resolution == "id" ? "手选 · " : resolution == "recent" ? "最近活跃 · " : "";
+        originLabel = ReadableLabel("原会话　" + originHint + (origin.Length > 0 ? origin : "标题未知"));
+        pathLabel = ReadableLabel("目录　　" + (path.Length > 0 ? path : "未提供"));
+        details.SetToolTip(originLabel, origin);
+        details.SetToolTip(pathLabel, path);
+        titleLabel = ReadableLabel("新会话标题");
+        modeLabel = ReadableLabel("交接方式");
+        targetLabel = ReadableLabel("");
+        targetLabel.ForeColor = OverlayAppearance.Ink;
+        targetLabel.Font = new Font(Font, FontStyle.Bold);
+        targetLabel.Visible = false;
+        Panel titleFrame = InputFrame(OverlayAppearance.Text(source, "next_title"), titleLabel.Text, false, out title);
+        Controls.AddRange(new Control[] { originLabel, pathLabel, titleLabel, titleFrame, modeLabel, targetLabel });
+        Arrange(originLabel, 16, 43, ContentWidth, 22);
+        Arrange(pathLabel, 16, 65, ContentWidth, 22);
+        string tail = path;
+        int pathWidth = Dip(ContentWidth) - 8;
+        while (tail.Length > 1 && TextRenderer.MeasureText("目录　　…" + tail, pathLabel.Font).Width > pathWidth)
+            tail = tail.Substring(char.IsSurrogatePair(tail, 0) ? 2 : 1);
+        if (tail.Length < path.Length) pathLabel.Text = "目录　　…" + tail;
+        Arrange(titleLabel, 16, 98, ContentWidth, 20);
+        Arrange(titleFrame, 16, 121, ContentWidth, 33);
+        Arrange(modeLabel, 16, 165, ContentWidth, 20);
 
         modes = new Panel { BackColor = OverlayAppearance.CardSurface };
-        modes.Paint += delegate(object sender, PaintEventArgs args) { Frame(args.Graphics, modes.ClientSize, OverlayAppearance.CardTile); };
         Controls.Add(modes);
-        Arrange(modes, 16, 112, 312, 34);
+        Arrange(modes, 16, 188, ContentWidth, 32);
         regularMode = Action("常规", delegate { SetMode("regular"); }, segment: true);
         phaseMode = Action("阶段收尾", delegate { SetMode("phase_close"); }, segment: true);
         earlyMode = Action("提前止损", delegate { SetMode("early_stop"); }, segment: true);
         modes.Controls.AddRange(new Control[] { regularMode, phaseMode, earlyMode });
-        Arrange(regularMode, 4, 4, 100, 26);
-        Arrange(phaseMode, 106, 4, 100, 26);
-        Arrange(earlyMode, 208, 4, 100, 26);
+        Arrange(regularMode, 0, 0, 112, 32);
+        Arrange(phaseMode, 118, 0, 112, 32);
+        Arrange(earlyMode, 236, 0, 112, 32);
 
-        evidenceLabel = new Label { Text = "已排除方案、失败证据与下一步验证", ForeColor = OverlayAppearance.CardMuted };
+        evidenceLabel = ReadableLabel("试过哪些方案、为何放弃、下一步怎么验证");
         evidenceFrame = InputFrame("", evidenceLabel.Text, true, out evidence);
-
-        preview = Action("预览", async delegate { await Run(true); });
+        preview = Action("预览文档", async delegate { await Run(true); });
         cancel = Action("取消", delegate { if (!Creating) Dismiss(); });
-        execute = Action("确认创建", async delegate { await Run(false); }, primary: true);
+        execute = Action("创建并交接", async delegate { await Run(false); }, primary: true);
         retry = Action("继续交接", async delegate { await Run(false, true); }, primary: true);
         retry.Visible = false;
         Controls.Add(retry);
-        feedback = new Label { ForeColor = OverlayAppearance.CardMuted, AutoEllipsis = true, Visible = false };
-        link = new LinkLabel { Text = "打开新会话", LinkColor = Color.LightSkyBlue, Visible = false };
-        copyLink = new LinkLabel { Text = "复制链接", LinkColor = Color.LightSkyBlue, Visible = false };
+        feedback = ReadableLabel("");
+        feedback.Visible = false;
+        link = new LinkLabel { Text = "打开新会话", LinkColor = OverlayAppearance.FocusInk, ActiveLinkColor = OverlayAppearance.Ink, Visible = false };
+        copyLink = new LinkLabel { Text = "复制链接", LinkColor = OverlayAppearance.FocusInk, ActiveLinkColor = OverlayAppearance.Ink, Visible = false };
         Controls.AddRange(new Control[] { evidenceLabel, evidenceFrame, preview, cancel, execute, feedback, link, copyLink });
-        progressTimer = new System.Windows.Forms.Timer { Interval = 2000 };
-        progressTimer.Tick += async delegate { await RefreshProgress(); };
         link.LinkClicked += delegate
         {
             if (!TryOpenHandoffLink()) ShowMessage("无法打开链接，可以复制后使用");
@@ -729,31 +856,29 @@ internal sealed class ConfirmCard : HandoffCard
         KeyDown += delegate(object sender, KeyEventArgs args)
         {
             if (args.KeyCode != Keys.Escape) return;
-            if (!Creating) Dismiss();
-            args.Handled = true;
+            args.SuppressKeyPress = true;
+            if (!submitting) Dismiss();
         };
-        FormClosing += delegate(object sender, FormClosingEventArgs args)
-        {
-            if (Creating && args.CloseReason == CloseReason.UserClosing) args.Cancel = true;
-        };
-        Disposed += delegate { progressTimer.Dispose(); };
         FormClosed += delegate { if (previewWindow != null) previewWindow.Close(); };
+        progressTimer = new System.Windows.Forms.Timer { Interval = 2000 };
+        progressTimer.Tick += async delegate { await RefreshProgress(); };
+        Disposed += delegate { progressTimer.Dispose(); details.Dispose(); };
         SetMode(mode);
-        Dictionary<string, object> existing = OverlayAppearance.Map(source, "delivery");
         ActiveControl = title;
-        if (existing != null)
+        Dictionary<string, object> previous = OverlayAppearance.Map(source, "delivery");
+        if (previous != null)
         {
-            string storedMessage = OverlayAppearance.Text(existing, "message");
-            retry.Visible = OverlayAppearance.Text(existing, "needs_retry") == "True";
-            ShowResult(OverlayAppearance.Text(existing, "title"),
-                storedMessage.Length != 0 ? storedMessage : "正在核对交接进度…");
+            delivered = true;
+            HideCompletedControls();
+            DisplayProgress(previous, "正在读取交接进度…");
+            if (!progressComplete) progressTimer.Start();
         }
     }
 
-    private void Frame(Graphics g, Size size, Color color)
+    private Label ReadableLabel(string text)
     {
-        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-        OverlayAppearance.CardBox(g, new RectangleF(.5f, .5f, size.Width - 1, size.Height - 1), Dip(8), color, OverlayAppearance.CardOutline);
+        return new Label { Text = text, ForeColor = OverlayAppearance.CardMuted,
+            AutoEllipsis = true, UseMnemonic = false };
     }
 
     private Panel InputFrame(string value, string label, bool multiline, out TextBox field)
@@ -761,10 +886,17 @@ internal sealed class ConfirmCard : HandoffCard
         Color inputColor = OverlayAppearance.CardTile;
         Panel panel = new Panel { BackColor = OverlayAppearance.CardSurface };
         TextBox box = new TextBox { Text = value, AccessibleName = label, Multiline = multiline,
-            MaxLength = multiline ? 4000 : 200, BackColor = inputColor, ForeColor = OverlayAppearance.Ink,
+            MaxLength = multiline ? 4000 : 160, BackColor = inputColor, ForeColor = OverlayAppearance.Ink,
             BorderStyle = BorderStyle.None, ScrollBars = multiline ? ScrollBars.Vertical : ScrollBars.None };
         panel.Controls.Add(box);
-        panel.Paint += delegate(object sender, PaintEventArgs args) { Frame(args.Graphics, panel.ClientSize, inputColor); };
+        panel.Paint += delegate(object sender, PaintEventArgs args)
+        {
+            args.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            OverlayAppearance.CardBox(args.Graphics, new RectangleF(.5f, .5f, panel.Width - 1, panel.Height - 1),
+                                      Dip(8), inputColor, box.Focused ? OverlayAppearance.FocusInk : OverlayAppearance.CardOutline);
+        };
+        box.GotFocus += delegate { panel.Invalidate(); };
+        box.LostFocus += delegate { panel.Invalidate(); };
         panel.Resize += delegate
         {
             int margin = Dip(10);
@@ -788,28 +920,25 @@ internal sealed class ConfirmCard : HandoffCard
         Graphics g = args.Graphics;
         g.ScaleTransform(CardScale, CardScale);
         Dictionary<string, object> health = OverlayAppearance.Map(source, "health");
-        string reading = OverlayAppearance.Tokens(OverlayAppearance.Number(health, "current_input_tokens"));
-        string percentage = OverlayAppearance.ContextPercent(health);
-        PaintHeader(g, health, delivered ? "交接进度" : "确认交接", reading + " · " + percentage);
-        string origin = OverlayAppearance.Text(source, "title");
-        string resolution = OverlayAppearance.Text(source, "resolution");
-        string hint = resolution == "id" ? "（手选）" : "";
-        OverlayAppearance.CardLabel(g, "源会话" + hint + " · " + origin, new RectangleF(34, 34, 294, 17),
-                                   11, OverlayAppearance.CardMuted);
+        string heading = delivered ? "交接进度" : "确认交接";
+        OverlayAppearance.CardLabel(g, heading, new RectangleF(16, 12, 202, 24),
+                                   16, OverlayAppearance.Ink, FontStyle.Bold);
         if (!delivered)
         {
-            string path = OverlayAppearance.Text(source, "cwd");
-            if (path.Length > 42) path = "…" + path.Substring(path.Length - 41);
-            OverlayAppearance.CardLabel(g, path.Length > 0 ? path : "在同项目创建新会话并投递 handoff.md",
-                                        new RectangleF(34, 50, 294, 17), 11, OverlayAppearance.CardMuted);
+            string tokens = OverlayAppearance.Tokens(OverlayAppearance.Number(health, "current_input_tokens"));
+            string percent = OverlayAppearance.ContextPercent(health);
+            var readings = new[] { tokens, percent }.Where(delegate(string value) { return value != "—"; });
+            string usage = string.Join(" · ", readings);
+            if (usage.Length > 0)
+                OverlayAppearance.CardLabel(g, "上下文 " + usage, new RectangleF(156, 14, 208, 21),
+                    12, OverlayAppearance.CardMuted, FontStyle.Regular, StringAlignment.Far);
         }
     }
 
-    protected override async void OnShown(EventArgs args)
+    protected override void OnShown(EventArgs args)
     {
         base.OnShown(args);
         if (!delivered) title.Select(title.TextLength, 0);
-        else await RefreshProgress();
     }
 
     private void SetMode(string value)
@@ -825,40 +954,42 @@ internal sealed class ConfirmCard : HandoffCard
 
     private void ResizeCard()
     {
-        int row = delivered ? 56 : 158;
-        if (!delivered && mode == "early_stop")
+        int row = 231;
+        if (delivered)
         {
-            Arrange(evidenceLabel, 16, row, 312, 17);
-            Arrange(evidenceFrame, 16, row + 20, 312, 46);
-            row += 77;
+            Arrange(targetLabel, 16, 42, ContentWidth, 24);
+            Arrange(originLabel, 16, 71, ContentWidth, 20);
+            row = 98;
+        }
+        else if (mode == "early_stop")
+        {
+            Arrange(evidenceLabel, 16, row, ContentWidth, 20);
+            Arrange(evidenceFrame, 16, row + 23, ContentWidth, 56);
+            row += 89;
+        }
+        if (delivered || feedback.Text.Length > 0)
+        {
+            Size size = TextRenderer.MeasureText(feedback.Text, feedback.Font, new Size(Dip(ContentWidth), int.MaxValue),
+                                                  TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+            int linesHeight = Math.Min(110, Math.Max(delivered ? 53 : 22, (int)Math.Ceiling(size.Height / CardScale) + 3));
+            Arrange(feedback, 16, row, ContentWidth, linesHeight);
+            row += linesHeight + 10;
         }
         if (delivered)
         {
-            Arrange(retry, 16, row, 82, 28);
-            Arrange(cancel, 278, row, 50, 28);
-            row += 28;
+            Arrange(link, 16, row + 6, 100, 23);
+            Arrange(copyLink, 117, row + 6, 75, 23);
+            Arrange(retry, 198, row, 94, 32);
+            Arrange(cancel, 298, row, 66, 32);
         }
         else
         {
-            Arrange(preview, 16, row, 50, 28);
-            Arrange(cancel, 203, row, 50, 28);
-            Arrange(execute, 261, row, 67, 28);
-            row += 28;
+            Arrange(preview, 16, row, 91, 32);
+            Arrange(cancel, 159, row, 93, 32);
+            Arrange(execute, 261, row, 103, 32);
         }
-        if (feedback.Text.Length > 0)
-        {
-            Size size = TextRenderer.MeasureText(feedback.Text, feedback.Font, new Size(Dip(312), int.MaxValue), TextFormatFlags.WordBreak);
-            int linesHeight = Math.Min(72, Math.Max(18, (int)Math.Ceiling(size.Height / CardScale)));
-            Arrange(feedback, 16, row + 10, 312, linesHeight);
-            row += 10 + linesHeight;
-        }
-        if (!string.IsNullOrEmpty(url) && IsHandoffLink(url))
-        {
-            Arrange(link, 16, row + 7, 120, 19);
-            Arrange(copyLink, 142, row + 7, 85, 19);
-            row += 26;
-        }
-        PlaceCard(row + 13);
+        Place(AnchorDock, ContentWidth + 32, row + 46, CardScale, 14);
+        Invalidate();
     }
 
     internal bool HasFocusWindow(IntPtr window)
@@ -885,8 +1016,7 @@ internal sealed class ConfirmCard : HandoffCard
             return args;
         }
         args.Add("--target-title=" + title.Text.Trim());
-        if (OverlayAppearance.Text(source, "resolution") == "title")
-            args.Add("--host-title=" + anchor.Host.Title);
+        Bridge.AddTitleArguments(args, anchor.Host, source);
         string trigger = mode;
         if (trigger == "regular")
         {
@@ -903,8 +1033,10 @@ internal sealed class ConfirmCard : HandoffCard
         if (Busy || (delivered && !retryOnly)) return;
         if (!retryOnly && string.IsNullOrWhiteSpace(title.Text)) { ShowMessage("请输入新会话标题"); return; }
         Busy = true;
-        Creating = !onlyPreview;
-        cancel.Enabled = onlyPreview;
+        submitting = !onlyPreview;
+        cancel.Enabled = !submitting;
+        if (submitting && retryOnly) retry.Text = retry.AccessibleName = "正在继续…";
+        if (submitting && !retryOnly) execute.Text = execute.AccessibleName = "正在创建…";
         retry.Enabled = execute.Enabled = preview.Enabled = title.Enabled = evidence.Enabled = modes.Enabled = false;
         ShowMessage(retryOnly ? "正在继续上次交接…" : onlyPreview ? "正在生成预览…" : "正在创建新会话并完成首轮确认…");
         List<string> arguments = Arguments(onlyPreview, retryOnly);
@@ -917,7 +1049,7 @@ internal sealed class ConfirmCard : HandoffCard
                 if (!unchanged || !HasFocusWindow(Native.GetForegroundWindow()) ||
                     OverlayAppearance.Text(source, "source_token").Length == 0)
                 {
-                    ShowMessage("无法确认当前来源，请关闭后重新选择会话。");
+                    ShowMessage("无法确认原会话。请关闭后重新选择。");
                     return;
                 }
             }
@@ -926,48 +1058,88 @@ internal sealed class ConfirmCard : HandoffCard
             string kind = OverlayAppearance.Text(result, "mode");
             if (kind == "created")
             {
-                string createdUrl = OverlayAppearance.Text(result, "url");
-                if (IsHandoffLink(createdUrl))
-                {
-                    url = createdUrl;
-                    copyLink.Visible = true;
-                    link.Visible = OverlayAppearance.Text(result, "turn_completed") == "True";
-                }
+                delivered = true;
+                HideCompletedControls();
                 openOnDelivery = OverlayAppearance.Text(result, "ok") == "True";
-                retry.Visible = OverlayAppearance.Text(result, "needs_retry") == "True";
-                ShowResult(OverlayAppearance.Text(result, "title"), OverlayAppearance.Text(result, "message"));
+                DisplayProgress(result, "已创建新会话，正在确认交接进度。");
                 if (DeliveryResult != null) DeliveryResult(result);
+                if (!progressComplete) progressTimer.Start();
                 OpenWhenDelivered(result);
             }
             else if (kind == "preview")
             {
-                ShowMessage("预览已生成 · 已脱敏 " + OverlayAppearance.Text(result, "redacted_count") + " 处");
+                ShowMessage("预览已生成。已脱敏 " + OverlayAppearance.Text(result, "redacted_count") + " 处。");
                 ShowPreview(OverlayAppearance.Text(result, "handoff_markdown"));
             }
             else ShowMessage(OverlayAppearance.Text(result, "message"));
         }
         catch (Exception)
         {
-            if (!IsDisposed) ShowMessage(onlyPreview ? "无法生成预览，请重试" : "交接结果未确认，请核查目标会话");
+            if (!IsDisposed) ShowMessage(onlyPreview ? "无法生成预览，请重试。" :
+                "未能确认交接结果。请从浮窗右键菜单查看上次交接进度。");
         }
         finally
         {
-            Busy = false;
-            Creating = false;
-            if (!IsDisposed) cancel.Enabled = retry.Enabled = true;
-            if (!IsDisposed) execute.Enabled = preview.Enabled = title.Enabled =
-                evidence.Enabled = modes.Enabled = !delivered;
+            Busy = submitting = false;
+            if (!IsDisposed)
+            {
+                cancel.Enabled = retry.Enabled = true;
+                cancel.Text = cancel.AccessibleName = delivered ? "关闭" : "取消";
+                retry.Text = retry.AccessibleName = "继续交接";
+                execute.Text = execute.AccessibleName = "创建并交接";
+                execute.Enabled = preview.Enabled = title.Enabled =
+                    evidence.Enabled = modes.Enabled = !delivered;
+            }
         }
     }
 
-    private void ShowResult(string targetTitle, string message)
+    protected override void OnFormClosing(FormClosingEventArgs args)
     {
-        delivered = true;
-        title.Parent.Visible = modes.Visible = evidenceFrame.Visible = evidenceLabel.Visible = preview.Visible = execute.Visible = false;
+        if (submitting && args.CloseReason == CloseReason.UserClosing) args.Cancel = true;
+        base.OnFormClosing(args);
+    }
+
+    private void HideCompletedControls()
+    {
+        title.Parent.Visible = titleLabel.Visible = modeLabel.Visible = modes.Visible = false;
+        evidenceFrame.Visible = evidenceLabel.Visible = preview.Visible = execute.Visible = false;
+        pathLabel.Visible = false;
         cancel.Text = cancel.AccessibleName = "关闭";
-        ActiveControl = cancel;
-        ShowMessage(targetTitle + " · " + message);
-        progressTimer.Start();
+        if (targetLabel.Text.Length == 0) SetTargetTitle(title.Text.Trim());
+    }
+
+    private void SetTargetTitle(string value)
+    {
+        if (string.Equals(value, targetLabel.Tag as string, StringComparison.Ordinal) ||
+            string.IsNullOrWhiteSpace(value) && targetLabel.Text.Length > 0) return;
+        targetLabel.Tag = value;
+        targetLabel.Text = "新会话　" + (value.Length > 0 ? value : "标题待确认");
+        targetLabel.Visible = true;
+        details.SetToolTip(targetLabel, value);
+    }
+
+    private void DisplayProgress(Dictionary<string, object> result, string fallback)
+    {
+        SetTargetTitle(OverlayAppearance.Text(result, "title"));
+        bool ready = OverlayAppearance.Text(result, "ready") == "True";
+        bool needsRetry = OverlayAppearance.Text(result, "needs_retry") == "True";
+        string target = OverlayAppearance.Text(result, "url");
+        bool canCopy = IsHandoffLink(target) && OverlayAppearance.Text(result, "project_confirmed") != "False";
+        bool failedCreate = OverlayAppearance.Text(result, "mode") == "created" && OverlayAppearance.Text(result, "ok") != "True";
+        bool canOpen = canCopy && (failedCreate || needsRetry || OverlayAppearance.Text(result, "turn_completed") == "True");
+        bool canRetry = needsRetry && !ready;
+        bool layoutChanged = link.Visible != canOpen || copyLink.Visible != canCopy || retry.Visible != canRetry;
+        url = canCopy ? target : null;
+        link.Visible = canOpen;
+        copyLink.Visible = canCopy;
+        retry.Visible = canRetry;
+        if (ready)
+        {
+            progressComplete = true;
+            progressTimer.Stop();
+        }
+        string message = OverlayAppearance.Text(result, "message");
+        UpdateMessage(message.Length > 0 ? message : fallback, layoutChanged);
     }
 
     private async Task RefreshProgress()
@@ -984,28 +1156,15 @@ internal sealed class ConfirmCard : HandoffCard
             if (IsDisposed || Busy) return;
             if (OverlayAppearance.Text(result, "ok") != "True")
             {
-                ShowMessage(OverlayAppearance.Text(result, "message"));
+                string problem = OverlayAppearance.Text(result, "message");
+                ShowMessage((problem.Length > 0 ? problem.TrimEnd('。', '！', '？', '.', ' ') + "。" : "暂时无法读取交接进度。") +
+                    "稍后会重新检查。");
                 return;
             }
-            retry.Visible = OverlayAppearance.Text(result, "needs_retry") == "True";
-            string target = OverlayAppearance.Text(result, "url");
-            if (IsHandoffLink(target))
-            {
-                url = target;
-                copyLink.Visible = true;
-                link.Visible = OverlayAppearance.Text(result, "turn_completed") == "True";
-            }
-            if (OverlayAppearance.Text(result, "ready") == "True")
-            {
-                retry.Visible = false;
-                progressComplete = true;
-                progressTimer.Stop();
-            }
-            string message = OverlayAppearance.Text(result, "title") + " · " + OverlayAppearance.Text(result, "message");
-            if (message != feedback.Text) ShowMessage(message);
+            DisplayProgress(result, "正在读取交接进度…");
             OpenWhenDelivered(result);
         }
-        catch (Exception) { }
+        catch (Exception) { if (!IsDisposed) ShowMessage("暂时无法读取交接进度。稍后会重新检查。"); }
         finally { checkingProgress = false; }
     }
 
@@ -1013,7 +1172,7 @@ internal sealed class ConfirmCard : HandoffCard
     {
         if (!openOnDelivery || !IsHandoffLink(url) || OverlayAppearance.Text(result, "turn_completed") != "True") return;
         openOnDelivery = false;
-        if (!TryOpenHandoffLink()) ShowMessage(feedback.Text + "。可点击「打开新会话」继续。");
+        if (!TryOpenHandoffLink()) ShowMessage("未能自动打开新会话。请点「打开新会话」重试。");
     }
 
     private bool TryOpenHandoffLink()
@@ -1034,9 +1193,20 @@ internal sealed class ConfirmCard : HandoffCard
 
     private void ShowMessage(string text)
     {
-        feedback.Text = text;
+        UpdateMessage(text, false);
+    }
+
+    private void UpdateMessage(string text, bool layoutChanged)
+    {
+        string message = string.IsNullOrWhiteSpace(text) ? "暂未收到交接状态。" : text;
+        if (feedback.Text != message)
+        {
+            feedback.Text = message;
+            details.SetToolTip(feedback, message);
+            layoutChanged = true;
+        }
         feedback.Visible = true;
-        ResizeCard();
+        if (layoutChanged) ResizeCard();
     }
 
     private bool Copy(string text)
@@ -1053,18 +1223,34 @@ internal sealed class ConfirmCard : HandoffCard
     private void ShowPreview(string markdown)
     {
         if (previewWindow != null) previewWindow.Close();
-        Rectangle screen = Screen.FromRectangle(Bounds).WorkingArea;
-        previewWindow = new Form { Text = "六章节交接预览", Size = new Size(Math.Min(Dip(660), screen.Width), Math.Min(Dip(515), screen.Height)),
-            StartPosition = FormStartPosition.CenterParent, ShowInTaskbar = false, TopMost = true,
-            BackColor = OverlayAppearance.CardSurface, ForeColor = OverlayAppearance.Ink };
+        Rectangle screen = Screen.FromControl(this).WorkingArea;
+        previewWindow = new Form { Text = "交接文档预览", Size = new Size(Math.Min(Dip(700), screen.Width), Math.Min(Dip(550), screen.Height)),
+            AutoScaleMode = AutoScaleMode.None, Font = Font, BackColor = OverlayAppearance.CardSurface,
+            ForeColor = OverlayAppearance.Ink, Padding = new Padding(Dip(12)),
+            StartPosition = FormStartPosition.CenterParent, ShowInTaskbar = false, TopMost = true };
         TextBox document = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
-            Dock = DockStyle.Fill, Text = markdown.Replace("\r\n", "\n").Replace("\n", "\r\n"), Font = Font,
-            BackColor = OverlayAppearance.CardSurface, ForeColor = OverlayAppearance.Ink };
-        Button copy = new Button { Text = "复制 Markdown", Height = Dip(32), BackColor = OverlayAppearance.CardTile };
-        copy.Click += delegate { if (Copy(markdown)) ShowMessage("已复制 Markdown"); };
-        copy.Dock = DockStyle.Bottom;
+            BackColor = OverlayAppearance.CardTile, ForeColor = OverlayAppearance.Ink, BorderStyle = BorderStyle.FixedSingle,
+            AccessibleName = "交接文档正文", Dock = DockStyle.Fill,
+            Text = string.IsNullOrEmpty(markdown) ? "交接文档为空。" : markdown.Replace("\r\n", "\n").Replace("\n", "\r\n") };
+        Panel footer = new Panel { Dock = DockStyle.Bottom, Height = Dip(45) };
+        CardButton copy = new CardButton("复制交接文档", CardScale, primary: true) { Enabled = !string.IsNullOrEmpty(markdown) };
+        Arrange(copy, 0, 10, 120, 34);
+        copy.Click += delegate
+        {
+            if (Copy(markdown)) copy.Text = copy.AccessibleName = "已复制";
+        };
+        CardButton close = new CardButton("关闭预览", CardScale);
+        Arrange(close, 128, 10, 90, 34);
+        close.Click += delegate { previewWindow.Close(); };
+        previewWindow.CancelButton = close;
+        footer.Controls.AddRange(new Control[] { copy, close });
         previewWindow.Controls.Add(document);
-        previewWindow.Controls.Add(copy);
+        previewWindow.Controls.Add(footer);
+        previewWindow.Shown += delegate
+        {
+            document.Focus();
+            document.Select(0, 0);
+        };
         previewWindow.FormClosed += delegate { previewWindow = null; };
         previewWindow.Show(this);
     }

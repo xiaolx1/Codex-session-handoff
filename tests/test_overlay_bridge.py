@@ -82,13 +82,15 @@ class OverlayBridgeTests(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute("INSERT INTO threads SELECT 'other', name, title, 'D:\\Other', rollout_path, source, "
                        "originator, archived, 5 FROM threads WHERE id = 'source'")
-        for hint in ('项目 V1 — Codex', '项目 V', 'Codex', '', '未匹配', '项目 V3 的记录'):
+        for hint, reason in (('项目 V1 — Codex', 'duplicate'), ('项目 V', 'unknown'), ('Codex', 'shell'),
+                             ('', 'shell'), ('未匹配', 'unknown'), ('项目 V3 的记录', 'unknown')):
             with self.subTest(title=hint):
                 result = self.cli('status', '--host', 'codex', '--title', hint)
                 self.assertIsNone(result['id'])
                 self.assertFalse(result['source_confirmed'])
                 self.assertFalse(result['can_execute'])
                 self.assertEqual(result['resolution'], 'choose')
+                self.assertEqual(result['choice_reason'], reason)
                 self.assertEqual(result['health']['compression_state'], 'gray')
                 candidates = {row['id'] for row in result['candidates']}
                 self.assertNotIn('cli', candidates)
@@ -101,6 +103,58 @@ class OverlayBridgeTests(unittest.TestCase):
         self.assertEqual(chosen['resolution'], 'id')
         self.assertTrue(chosen['source_confirmed'])
         self.assertTrue(chosen['source_token'])
+
+    def test_attached_records_do_not_compete_for_overlay_source(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute('ALTER TABLE threads ADD COLUMN attached_thread_parent_id TEXT')
+            db.execute("INSERT INTO threads SELECT 'attached', name, title, cwd, rollout_path, source, "
+                       "originator, archived, 5, id FROM threads WHERE id = 'source'")
+        data = self.cli('status', '--host', 'codex', '--title', '项目 V1', '--chat-header')
+        self.assertEqual(data['id'], 'source')
+        self.assertEqual(data['health']['current_input_tokens'], 160000)
+        choices = self.cli('status', '--host', 'codex', '--title', '未匹配')['candidates']
+        self.assertEqual({choice['id'] for choice in choices}, {'source', 'sibling'})
+        self.assertEqual(self.cli('status', '--host', 'codex', '--id', 'attached')['id'], 'attached')
+        args = ['--host', 'codex', '--id', 'source', '--source-token', data['source_token'],
+                '--host-title=项目 V1', '--chat-header']
+        self.assertEqual(self.cli('preview', *args)['mode'], 'preview')
+        deferred = self.cli('defer', *args)
+        self.assertTrue(deferred['health']['handoff_pending'])
+        self.assertEqual(deferred['resolution'], 'title')
+        self.assertEqual(self.cli('execute', *args)['id'], 'new-thread')
+
+    def test_chat_header_preserves_literal_title_and_requires_boolean(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE threads SET name = 'Codex' WHERE id = 'source'")
+            db.execute("UPDATE threads SET name = '项目 V3 — Codex' WHERE id = 'sibling'")
+            db.execute("UPDATE threads SET name = '项目 V3', source = 'vscode' WHERE id = 'cli'")
+        requests = [
+            {'title': 'Codex'}, {'title': 'Codex', 'chat_header': False},
+            {'title': 'Codex', 'chat_header': 'true'}, {'title': 'Codex', 'chat_header': 1},
+            {'title': '  ', 'chat_header': True}, {'title': 'codex', 'chat_header': True},
+            {'title': '项目 V3 — Codex'}, {'title': 'Codex — Codex'},
+            {'title': '项目 V3 — Codex', 'chat_header': True}, {'title': '项目 V3', 'chat_header': True},
+        ]
+        payload = ''.join(json.dumps({'host': 'codex', **request}) + '\n' for request in requests)
+        worker = subprocess.run([sys.executable, '-B', str(BRIDGE), 'serve-status'], env=self.env,
+                                input=payload, capture_output=True, encoding='utf-8', timeout=20, check=True)
+        result = [json.loads(line) for line in worker.stdout.splitlines()]
+        self.assertEqual([(data['id'], data.get('choice_reason')) for data in result],
+                         [(None, 'shell')] * 5 + [('source', None), (None, 'duplicate'), (None, 'shell'),
+                                                 ('sibling', None), ('cli', None)])
+        token = result[5]['source_token']
+        self.assertEqual(self.cli('preview', '--host', 'codex', '--id', 'source',
+                                  '--source-token', token, '--host-title=Codex', '--chat-header')['mode'], 'preview')
+
+    def test_empty_desktop_has_no_automatic_source(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE threads SET archived = 1 WHERE source = 'vscode'")
+        result = self.cli('status', '--host', 'codex', '--title', '新会话', '--chat-header')
+        self.assertEqual((result['resolution'], result['choice_reason']), ('choose', 'unknown'))
+        self.assertEqual(result['candidates'], [])
+        self.assertFalse(result['can_execute'])
+        self.assertIsNone(result['id'])
+        self.assertEqual(self.cli('status', '--host', 'codex', '--id', 'cli')['id'], 'cli')
 
     def test_stale_host_or_project_denies_execution(self):
         token = self.cli('status', '--host', 'codex', '--title', '项目 V1')['source_token']
@@ -119,6 +173,22 @@ class OverlayBridgeTests(unittest.TestCase):
                                       env=self.env, capture_output=True, encoding='utf-8', timeout=20)
                 self.assertFalse(json.loads(task.stdout)['ok'])
                 self.assertFalse(self.trace.exists())
+
+    def test_trusted_title_becoming_duplicate_denies_preview_execute_and_defer(self):
+        data = self.cli('status', '--host', 'codex', '--title', '项目 V1', '--chat-header')
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE threads SET name = '项目 V1' WHERE id = 'sibling'")
+        args = ['--host', 'codex', '--id', 'source', '--source-token', data['source_token'],
+                '--host-title=项目 V1', '--chat-header']
+        for command in ('preview', 'execute', 'defer'):
+            with self.subTest(command=command):
+                task = subprocess.run([sys.executable, '-B', str(BRIDGE), command, *args],
+                                      env=self.env, capture_output=True, encoding='utf-8', timeout=20)
+                result = json.loads(task.stdout)
+                self.assertFalse(result['ok'])
+                self.assertIn('重名', result['message'])
+        self.assertFalse(self.trace.exists())
+        self.assertFalse(self.cli('status', '--host', 'codex', '--id', 'source')['health']['handoff_pending'])
 
     def test_retry_only_never_starts_a_new_handoff(self):
         task = subprocess.run([sys.executable, '-B', str(BRIDGE), 'execute', '--host', 'codex',
@@ -188,7 +258,9 @@ class OverlayBridgeTests(unittest.TestCase):
                 original = self.cli('status', '--host', 'codex', '--id', 'source')['health']
                 self.assertEqual(original['compression_state'], 'green')
                 for command in ('defer', 'status'):
-                    health = self.cli(command, '--host', 'codex', '--id', 'source')['health']
+                    data = self.cli(command, '--host', 'codex', '--id', 'source')
+                    self.assertEqual(data['resolution'], 'id')
+                    health = data['health']
                     self.assertTrue(health['handoff_pending'])
                     self.assertEqual(health['compaction_count'], count)
                     self.assertEqual(health['compression_state'], 'red')

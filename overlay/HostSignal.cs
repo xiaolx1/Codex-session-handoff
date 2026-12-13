@@ -12,6 +12,7 @@ internal sealed class HostSignal
     public IntPtr Window;
     public string Kind;
     public string Title;
+    public bool ChatHeader;
     public Rectangle Client;
 
     internal static HostSignal FromWindow(IntPtr window)
@@ -43,9 +44,15 @@ internal sealed class HostSignal
             HostSignal current = FromWindow(Window);
             if (current == null || current.Kind != Kind || !Native.IsWindowVisible(Window)) return false;
             current.ReadChatTitle(AutomationElement.FromHandle(Window));
-            return string.Equals(current.Title, Title, StringComparison.Ordinal);
+            return SameChat(current);
         }
         catch (Exception) { return false; }
+    }
+
+    internal bool SameChat(HostSignal other)
+    {
+        return other != null && Window == other.Window && Kind == other.Kind &&
+            ChatHeader == other.ChatHeader && string.Equals(Title, other.Title, StringComparison.Ordinal);
     }
 
     internal static bool ProjectShowsChat(string project, string title)
@@ -255,25 +262,86 @@ internal sealed class HostSignal
 
     internal void ReadChatTitle(AutomationElement root)
     {
-        AutomationElement toolbar = root.FindFirst(TreeScope.Descendants, new AndCondition(
+        ChatHeader = false;
+        var visible = new PropertyCondition(AutomationElement.IsOffscreenProperty, false);
+        var documentType = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document);
+        var chatToolbar = new AndCondition(visible,
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ToolBar),
             new OrCondition(new PropertyCondition(AutomationElement.NameProperty, "Chat toolbar"),
-                            new PropertyCondition(AutomationElement.NameProperty, "聊天工具栏"))));
+                            new PropertyCondition(AutomationElement.NameProperty, "聊天工具栏")));
+        var toolbars = root.FindAll(TreeScope.Descendants, chatToolbar);
+        if (toolbars.Count > 1)
+        {
+            Title = string.Empty;
+            return;
+        }
+        string documentName = null;
+        AutomationElement toolbar = toolbars.Count == 1 ? toolbars[0] : null;
         if (toolbar != null)
         {
-            AutomationElement heading = toolbar.FindFirst(TreeScope.Descendants,
-                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text));
-            if (heading != null && !string.IsNullOrWhiteSpace(heading.Current.Name))
+            var documentWalker = new TreeWalker(documentType);
+            var cache = new CacheRequest();
+            cache.Add(AutomationElement.IsOffscreenProperty);
+            cache.Add(AutomationElement.AutomationIdProperty);
+            cache.Add(AutomationElement.NameProperty);
+            AutomationElement document = documentWalker.GetParent(toolbar, cache);
+            if (document != null)
             {
-                Title = heading.Current.Name;
-                return;
+                var info = document.Cached;
+                if (info.IsOffscreen || documentWalker.GetParent(document) != null)
+                {
+                    Title = string.Empty;
+                    return;
+                }
+                documentName = info.Name;
+                if (info.AutomationId == "RootWebArea" && !string.IsNullOrWhiteSpace(documentName))
+                {
+                    string headerName = DirectTitleName(toolbar, ControlType.Button);
+                    if (!string.IsNullOrWhiteSpace(headerName))
+                    {
+                        // The toolbar and document can briefly report different chats during navigation.
+                        ChatHeader = string.Equals(headerName, documentName, StringComparison.Ordinal);
+                        Title = ChatHeader ? headerName : string.Empty;
+                        return;
+                    }
+                }
             }
         }
-        AutomationElement document = root.FindFirst(TreeScope.Descendants, new OrCondition(
-            new PropertyCondition(AutomationElement.AutomationIdProperty, "RootWebArea"),
-            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document)));
-        if (document != null && !string.IsNullOrWhiteSpace(document.Current.Name))
-            Title = document.Current.Name;
+        if (documentName == null)
+        {
+            var fallbackDocuments = root.FindAll(TreeScope.Descendants, new AndCondition(visible, documentType));
+            if (fallbackDocuments.Count > 1)
+            {
+                Title = string.Empty;
+                return;
+            }
+            if (fallbackDocuments.Count == 1) documentName = fallbackDocuments[0].Current.Name;
+        }
+        if (!string.IsNullOrWhiteSpace(documentName)) Title = documentName;
+        else if (toolbar != null)
+        {
+            string heading = DirectTitleName(toolbar, ControlType.Text);
+            if (!string.IsNullOrWhiteSpace(heading)) Title = heading;
+        }
+    }
+
+    private static string DirectTitleName(AutomationElement toolbar, ControlType role)
+    {
+        // The control view flattens the group containing the toolbar's auxiliary buttons.
+        var walker = TreeWalker.RawViewWalker;
+        var cache = new CacheRequest();
+        cache.Add(AutomationElement.ControlTypeProperty);
+        cache.Add(AutomationElement.IsOffscreenProperty);
+        cache.Add(AutomationElement.NameProperty);
+        string name = null;
+        for (var child = walker.GetFirstChild(toolbar, cache); child != null; child = walker.GetNextSibling(child, cache))
+        {
+            var item = child.Cached;
+            if (item.ControlType != role || item.IsOffscreen) continue;
+            if (name != null) return null;
+            name = item.Name ?? string.Empty;
+        }
+        return name;
     }
 }
 

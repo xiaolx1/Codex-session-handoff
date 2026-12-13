@@ -104,12 +104,14 @@ class CodexTests(unittest.TestCase):
         self.trace = self.directory / 'trace.jsonl'
         self.environment = dict(os.environ, CODEX_HOME=str(self.directory), CODEX_CLI_PATH=str(self.stub), STUB_TRACE=str(self.trace), LOCALAPPDATA=str(self.directory))
 
-    def mcp(self, methods, plugin=PLUGIN, env=None):
+    def mcp(self, methods, env=None, *, command=None, cwd=None):
         requests = [{'jsonrpc': '2.0', 'id': index, 'method': method, 'params': params}
                     for index, (method, params) in enumerate(methods)]
-        process = subprocess.run([sys.executable, '-B', '-X', 'utf8', str(plugin / 'bin/server.py')],
+        if command is None:
+            command = [sys.executable, '-B', '-X', 'utf8', str(PLUGIN / 'bin/server.py')]
+        process = subprocess.run(command,
             input=''.join(json.dumps(request) + '\n' for request in requests),
-            capture_output=True, encoding='utf-8', env=env or self.environment, timeout=40, cwd=self.directory)
+            capture_output=True, encoding='utf-8', env=env or self.environment, timeout=40, cwd=cwd or self.directory)
         self.assertEqual(process.returncode, 0, process.stderr)
         replies = [json.loads(line) for line in process.stdout.splitlines()]
         self.assertEqual(len(replies), len(requests))
@@ -450,14 +452,28 @@ class CodexTests(unittest.TestCase):
         app.assert_not_called()
 
     def test_self_contained(self):
-        installed = self.directory / 'installed'
+        installed = self.directory / '测试安装 copy'
         shutil.copytree(PLUGIN, installed)
         shutil.copytree(ROOT / 'shared', installed / 'bin/shared', ignore=shutil.ignore_patterns('__pycache__'), dirs_exist_ok=True)
-        result = self.mcp([('initialize', {}), ('tools/call', {'name': 'handoff_preview', 'arguments': {'thread_id': 'source'}})], plugin=installed)
-        self.assertEqual(result[0]['serverInfo']['name'], 'codex-handoff')
+        config = json.loads((installed / '.mcp.json').read_text(encoding='utf-8'))['mcpServers']['codex_handoff']
+        self.assertEqual(config['command'], 'python')
+        # Codex resolves a declared relative cwd from the installed plugin directory.
+        cwd = installed / config['cwd'] if 'cwd' in config else self.directory
+        result = self.mcp([
+            ('initialize', {}),
+            ('tools/list', {}),
+            ('resources/list', {}),
+            ('resources/read', {'uri': codex.URI}),
+            ('tools/call', {'name': 'handoff_preview', 'arguments': {'thread_id': 'source'}}),
+        ], command=[sys.executable, *config['args']], cwd=cwd)
         manifest = json.loads((installed / '.codex-plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(result[0]['serverInfo']['version'], manifest['version'])
-        self.assertFalse(result[1]['isError'])
+        self.assertEqual(result[0]['serverInfo'], {'name': manifest['name'], 'version': manifest['version']})
+        self.assertCountEqual([tool['name'] for tool in result[1]['tools']], [tool['name'] for tool in codex.TOOLS])
+        self.assertEqual([resource['uri'] for resource in result[2]['resources']], [codex.URI])
+        panel = result[3]['contents'][0]['text']
+        self.assertIn('ui/initialize', panel)
+        self.assertIn(f"appInfo:{{name:'{manifest['name']}',version:'{manifest['version']}'}}", panel)
+        self.assertFalse(result[4]['isError'], result[4])
 
     def test_large_handoff_stays_in_file_without_cli_truncation(self):
         body = '字' * 20000 + '\U0001f600' * 10000 + '\n保留尾部验收要求'

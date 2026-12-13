@@ -12,11 +12,12 @@ internal static class OverlayAppearance
         @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 0), 1);
     internal static readonly Color Ink = Palette(23, 241, SystemColors.WindowText);
     internal static readonly Color CardSurface = Palette(250, 24, SystemColors.Window);
-    internal static readonly Color CardOutline = Palette(211, 44, SystemColors.WindowText);
-    internal static readonly Color CardTile = Palette(242, 28, SystemColors.Window);
-    internal static readonly Color CardMuted = Palette(83, 161, SystemColors.WindowText);
+    internal static readonly Color CardOutline = Palette(211, 58, SystemColors.WindowText);
+    internal static readonly Color CardTile = Palette(242, 34, SystemColors.Window);
+    internal static readonly Color CardMuted = Palette(83, 184, SystemColors.WindowText);
     internal static readonly Color CardBlue = SystemInformation.HighContrast ? SystemColors.Highlight : Color.FromArgb(28, 99, 207);
     internal static readonly Color PrimaryInk = SystemInformation.HighContrast ? SystemColors.HighlightText : Color.White;
+    internal static readonly Color FocusInk = SystemInformation.HighContrast ? SystemColors.HotTrack : Light ? Color.FromArgb(21, 77, 171) : Color.FromArgb(147, 197, 253);
     private static readonly FontFamily CapsuleFont = new FontFamily("Microsoft YaHei UI");
 
     private static Color Palette(int light, int dark, Color highContrast)
@@ -85,17 +86,17 @@ internal static class OverlayAppearance
     internal static string CompressionTitle(Dictionary<string, object> health)
     {
         string count = Text(health, "compaction_count");
-        if (count.Length == 0) return "正在读取压缩次数";
-        return "累计压缩 " + count + " 次" + (Text(health, "count_incomplete") == "True" ? "以上" : "");
+        if (count.Length == 0) return "压缩次数待确认";
+        return "已压缩 " + count + " 次" + (Text(health, "count_incomplete") == "True" ? "以上" : "");
     }
 
     internal static string StateTitle(string state)
     {
         switch (state)
         {
-            case "green": return "继续工作";
-            case "yellow": return "上下文偏高";
-            case "orange": return "建议压缩";
+            case "green": return "上下文状态";
+            case "yellow": return "留意交接时机";
+            case "orange": return "准备交接";
             case "red": return "建议交接";
             case "gray": return "等待上下文读数";
             default: return "正在读取会话";
@@ -445,6 +446,7 @@ internal sealed class CardButton : Button
 {
     private readonly float scale;
     private readonly bool primary, segment;
+    private bool keyboardPressed;
     internal bool Selected { get; set; }
 
     internal CardButton(string text, float scale, bool primary = false, bool segment = false)
@@ -459,35 +461,53 @@ internal sealed class CardButton : Button
         UseVisualStyleBackColor = false;
     }
 
+    protected override void OnKeyDown(KeyEventArgs args)
+    {
+        if (args.KeyCode == Keys.Space) { keyboardPressed = true; Invalidate(); }
+        base.OnKeyDown(args);
+    }
+
+    protected override void OnKeyUp(KeyEventArgs args)
+    {
+        keyboardPressed = false;
+        Invalidate();
+        base.OnKeyUp(args);
+    }
+
+    protected override void OnLostFocus(EventArgs args)
+    {
+        keyboardPressed = false;
+        Invalidate();
+        base.OnLostFocus(args);
+    }
+
     protected override void OnPaint(PaintEventArgs args)
     {
         Graphics g = args.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-        g.Clear(segment ? OverlayAppearance.CardTile : OverlayAppearance.CardSurface);
+        g.Clear(OverlayAppearance.CardSurface);
         bool hovered = Enabled && ClientRectangle.Contains(PointToClient(Cursor.Position));
-        Color fill = segment ? OverlayAppearance.CardTile : OverlayAppearance.CardSurface;
-        if (Selected || (hovered && !primary)) fill = OverlayAppearance.CardOutline;
-        if (primary && Enabled) fill = hovered ? Color.FromArgb(37, 107, 222) : OverlayAppearance.CardBlue;
+        bool pressed = Enabled && (keyboardPressed || hovered && Capture && (MouseButtons & MouseButtons.Left) != 0);
+        Color fill = OverlayAppearance.CardTile;
+        if (Selected) fill = OverlayAppearance.CardTile;
+        if (hovered && !primary) fill = pressed ? OverlayAppearance.CardOutline : OverlayAppearance.CardTile;
+        if (primary && Enabled) fill = SystemInformation.HighContrast ? SystemColors.Highlight : pressed ? Color.FromArgb(27, 68, 139) :
+            hovered ? Color.FromArgb(38, 98, 197) : OverlayAppearance.CardBlue;
         if (primary && !Enabled) fill = OverlayAppearance.CardTile;
-        Color edge = segment || primary && Enabled ? Color.Empty : OverlayAppearance.CardOutline;
+        Color edge = Focused && ShowFocusCues || Selected ? OverlayAppearance.FocusInk :
+            primary && Enabled ? Color.Empty : OverlayAppearance.CardOutline;
         Color ink = primary && Enabled ? OverlayAppearance.PrimaryInk
             : !Enabled || segment && !Selected ? OverlayAppearance.CardMuted : OverlayAppearance.Ink;
         g.ScaleTransform(scale, scale);
         RectangleF box = new RectangleF(.5f, .5f, Width / scale - 1, Height / scale - 1);
         OverlayAppearance.CardBox(g, box, 7, fill, edge);
         OverlayAppearance.CardLabel(g, Text, box, 12, ink, primary || Selected ? FontStyle.Bold : FontStyle.Regular, StringAlignment.Center);
-        if (Focused && ShowFocusCues)
-        {
-            using (Pen focus = new Pen(OverlayAppearance.CardMuted) { DashStyle = DashStyle.Dot })
-            using (GraphicsPath shape = OverlayAppearance.Rounded(RectangleF.Inflate(box, -2, -2), 10)) g.DrawPath(focus, shape);
-        }
     }
 }
 
 internal class HandoffCard : FloatingCard
 {
-    internal const int CardWidth = 344;
     protected readonly Dock AnchorDock;
     protected readonly float CardScale;
 
@@ -495,7 +515,7 @@ internal class HandoffCard : FloatingCard
     {
         AnchorDock = dock;
         Rectangle screen = Screen.FromRectangle(dock.Bounds).WorkingArea;
-        CardScale = Math.Min(dock.Scale, Math.Min(screen.Width / 360f, screen.Height / (float)maxHeight));
+        CardScale = Math.Min(dock.Scale, Math.Min(screen.Width / (passive ? 360f : 380f), screen.Height / (float)maxHeight));
         DoubleBuffered = true;
         BackColor = OverlayAppearance.CardSurface;
     }
@@ -507,8 +527,6 @@ internal class HandoffCard : FloatingCard
         control.Bounds = Rectangle.FromLTRB(Dip(x), Dip(y), Dip(x + width), Dip(y + height));
     }
 
-    protected void PlaceCard(int height) { Place(AnchorDock, CardWidth, height, CardScale, 14); }
-
     protected override void OnPaint(PaintEventArgs args)
     {
         args.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
@@ -517,14 +535,6 @@ internal class HandoffCard : FloatingCard
                                   14 * CardScale, BackColor, OverlayAppearance.CardOutline);
     }
 
-    protected void PaintHeader(Graphics g, Dictionary<string, object> health, string heading, string tag)
-    {
-        OverlayAppearance.CardLamp(g, 21, 24, OverlayAppearance.CompressionLamp(health));
-        OverlayAppearance.CardLabel(g, heading, new RectangleF(34, 13, 176, 23), 14, OverlayAppearance.Ink, FontStyle.Bold);
-        RectangleF badge = new RectangleF(221, 13, 107, 21);
-        OverlayAppearance.CardBox(g, badge, 10, OverlayAppearance.CardTile, OverlayAppearance.CardOutline);
-        OverlayAppearance.CardLabel(g, tag, badge, 10.5f, OverlayAppearance.CardMuted, FontStyle.Regular, StringAlignment.Center);
-    }
 }
 
 internal sealed class HoverCard : HandoffCard
@@ -548,21 +558,22 @@ internal sealed class HoverCard : HandoffCard
     {
         snapshot = data;
         bool choose = OverlayAppearance.Text(snapshot, "resolution") == "choose";
-        go.Visible = choose || OverlayAppearance.Text(snapshot, "can_execute") == "True";
-        go.Text = go.AccessibleName = choose ? "选择" : OverlayAppearance.Map(snapshot, "delivery") == null ? "交接" : "查看";
+        go.Visible = choose ? HasSourceChoices() : OverlayAppearance.Text(snapshot, "can_execute") == "True";
+        go.Text = go.AccessibleName = choose ? "选择会话" : OverlayAppearance.Map(snapshot, "delivery") == null ? "交接" : "查看";
         if (choose)
         {
-            Arrange(go, 290, 12, 54, 26);
+            Array.Clear(modeRects, 0, modeRects.Length);
+            Arrange(go, 266, 12, 78, 30);
             cardHeight = 68;
             Place(AnchorDock, HoverWidth, cardHeight, CardScale, 14);
             Invalidate();
             return;
         }
         int rows = BreakdownRowCount();
-        int breakdownBottom = 146 + 48 + rows * 19;
+        int breakdownBottom = 159 + 49 + rows * 21;
         int trendBottom = breakdownBottom + 8 + 68;
         int footerY = trendBottom + 17;
-        Arrange(go, 290, footerY, 54, 26);
+        Arrange(go, 282, footerY, 62, 30);
         int nextHeight = OverlayAppearance.Map(snapshot, "health") == null ? 70 : footerY + 37;
         if (nextHeight != cardHeight)
         {
@@ -570,6 +581,12 @@ internal sealed class HoverCard : HandoffCard
             Place(AnchorDock, HoverWidth, cardHeight, CardScale, 14);
         }
         Invalidate();
+    }
+
+    private bool HasSourceChoices()
+    {
+        var candidates = OverlayAppearance.List(snapshot, "candidates");
+        return candidates != null && candidates.Count > 0;
     }
 
     private int BreakdownRowCount()
@@ -622,66 +639,87 @@ internal sealed class HoverCard : HandoffCard
 
         if (OverlayAppearance.Text(snapshot, "resolution") == "choose")
         {
-            OverlayAppearance.CardLabel(g, "请选择要交接的源会话", new RectangleF(16, 12, 264, 24),
+            bool hasChoices = HasSourceChoices();
+            string chooserTitle = "暂无可选会话";
+            string detail = "";
+            if (hasChoices)
+            {
+                switch (OverlayAppearance.Text(snapshot, "choice_reason"))
+                {
+                    case "duplicate":
+                        chooserTitle = "有多个同名会话";
+                        detail = "按目录和会话编号选择原会话。";
+                        break;
+                    case "unknown":
+                        chooserTitle = "没找到匹配的会话";
+                        detail = "请从列表中核对并选择原会话。";
+                        break;
+                    case "shell":
+                        chooserTitle = "未读到会话标题";
+                        detail = "请从列表中选择原会话。";
+                        break;
+                    default:
+                        chooserTitle = "选择要交接的原会话";
+                        detail = "请核对目录和会话编号。";
+                        break;
+                }
+            }
+            OverlayAppearance.CardLabel(g, chooserTitle, new RectangleF(16, 12, 242, 24),
                                        14, OverlayAppearance.Ink, FontStyle.Bold);
-            OverlayAppearance.CardLabel(g, "当前标题无法唯一定位，请核对目录和会话编号。", new RectangleF(16, 39, 328, 18),
-                                       11, OverlayAppearance.CardMuted);
+            if (hasChoices)
+            {
+                OverlayAppearance.CardLabel(g, detail, new RectangleF(16, 43, 328, 18),
+                                           11, OverlayAppearance.CardMuted);
+            }
             return;
         }
-        // 1. Classic Header: lamp + bold status title + neutral compaction pill + subtle model/turn subtitle
         OverlayAppearance.CardLamp(g, 21, 23, OverlayAppearance.CompressionLamp(health));
-        OverlayAppearance.CardLabel(g, OverlayAppearance.StateTitle(state), new RectangleF(34, 12, 186, 22),
-                                   14, OverlayAppearance.Ink, FontStyle.Bold);
-        RectangleF compBadge = new RectangleF(238, 13, 106, 20);
-        OverlayAppearance.CardBox(g, compBadge, 10, OverlayAppearance.CardTile, OverlayAppearance.CardOutline);
-        OverlayAppearance.CardLabel(g, OverlayAppearance.CompressionTitle(health), compBadge,
-                                   10.5f, OverlayAppearance.CardMuted, FontStyle.Regular, StringAlignment.Center);
+        string heading = OverlayAppearance.Text(health, "handoff_pending") == "True" ? "已标记待交接" : OverlayAppearance.StateTitle(state);
+        OverlayAppearance.CardLabel(g, heading, new RectangleF(34, 12, 160, 22),
+                                   15, OverlayAppearance.Ink, FontStyle.Bold);
+        OverlayAppearance.CardLabel(g, OverlayAppearance.CompressionTitle(health), new RectangleF(204, 13, 140, 21),
+                                   11.5f, OverlayAppearance.CardMuted, FontStyle.Regular, StringAlignment.Far);
 
         string message = OverlayAppearance.Text(snapshot, "message");
-        string subtitle = message.Length == 0 ? BuildSubtitle(health, state) : message;
+        string subtitle = message.Length == 0 ? BuildSubtitle(health) : message;
         OverlayAppearance.CardLabel(g, subtitle, new RectangleF(34, 35, 310, 17), 11, OverlayAppearance.CardMuted);
         if (health == null) return;
 
-        // 2. Classic Context Bar: "上下文 83.1K / 258.4K · 剩 175.3K" + right-aligned bold percentage + 5px bar
         double? used = OverlayAppearance.Number(health, "current_input_tokens");
         double? window = OverlayAppearance.Number(health, "model_context_window");
         double? ratio = OverlayAppearance.Number(health, "context_ratio");
-        string usageText = "上下文 " + OverlayAppearance.Tokens(used) + " / " + OverlayAppearance.Tokens(window);
-        if (used.HasValue && window.HasValue && window.Value > 0)
-        {
-            usageText += "  ·  剩 " + OverlayAppearance.Tokens(Math.Max(0, window.Value - used.Value));
-        }
-        OverlayAppearance.CardLabel(g, usageText, new RectangleF(16, 56, 268, 18), 11.5f, OverlayAppearance.Ink);
-        OverlayAppearance.CardLabel(g, OverlayAppearance.ContextPercent(health), new RectangleF(286, 56, 58, 18),
-                                   12, OverlayAppearance.Ink, FontStyle.Bold, StringAlignment.Far);
-        DrawMeter(g, new RectangleF(16, 78, 328, 5), ratio, OverlayAppearance.WaterBarColor(health));
+        string usageText = used.HasValue ? "已用 " + OverlayAppearance.Tokens(used) + " / " + OverlayAppearance.Tokens(window)
+                                         : "等待读取上下文用量";
+        string remaining = used.HasValue && window.HasValue && window.Value > 0
+            ? "剩余 " + OverlayAppearance.Tokens(Math.Max(0, window.Value - used.Value)) : "";
+        OverlayAppearance.CardLabel(g, usageText, new RectangleF(16, 59, 237, 22), 14, OverlayAppearance.Ink, FontStyle.Bold);
+        OverlayAppearance.CardLabel(g, OverlayAppearance.ContextPercent(health), new RectangleF(252, 59, 92, 22),
+                                   14, OverlayAppearance.Ink, FontStyle.Bold, StringAlignment.Far);
+        DrawMeter(g, new RectangleF(16, 85, 328, 5), ratio, OverlayAppearance.WaterBarColor(health));
+        OverlayAppearance.CardLabel(g, remaining, new RectangleF(16, 93, 328, 19), 12, OverlayAppearance.CardMuted);
 
-        // 3. Classic 3 Rounded Metric Tiles: 压后基线 | 缓存复用 | 新增输入
         double? hit = OverlayAppearance.Number(cache, "cache_hit_pct");
         double? uncached = OverlayAppearance.Number(cache, "uncached_input");
         string baseline = OverlayAppearance.Tokens(OverlayAppearance.Number(health, "post_compaction_input_tokens"));
         if (OverlayAppearance.Text(health, "awaiting_post_compaction") == "True") baseline = "等待读数";
         else if (baseline == "—" && OverlayAppearance.Text(health, "compaction_count") == "0") baseline = "未压缩";
-        DrawMetricTile(g, 16, 92, 104, 46, "压后基线", baseline);
-        DrawMetricTile(g, 128, 92, 104, 46, "缓存复用", hit.HasValue ? hit.Value.ToString("0.#", CultureInfo.InvariantCulture) + "%" : "—");
-        DrawMetricTile(g, 240, 92, 104, 46, "新增输入", OverlayAppearance.Tokens(uncached));
+        DrawMetric(g, 16, 116, 108, "压缩后首次读数", baseline);
+        DrawMetric(g, 132, 116, 98, "近期缓存命中", hit.HasValue ? hit.Value.ToString("0.#", CultureInfo.InvariantCulture) + "%" : "—");
+        DrawMetric(g, 238, 116, 106, "近期未缓存均值", OverlayAppearance.Tokens(uncached));
 
-        // 4. Modular Context Breakdown Tile (估算口径)
         int rows = BreakdownRowCount();
-        int breakdownHeight = 48 + rows * 19;
-        RectangleF breakdownTile = new RectangleF(16, 146, 328, breakdownHeight);
-        OverlayAppearance.CardBox(g, breakdownTile, 9, OverlayAppearance.CardTile, OverlayAppearance.CardOutline);
-        OverlayAppearance.CardLabel(g, "上下文构成", new RectangleF(26, 153, 66, 17), 11, OverlayAppearance.Ink, FontStyle.Bold);
-        OverlayAppearance.CardLabel(g, "估算", new RectangleF(91, 154, 40, 16), 10, Color.FromArgb(124, 128, 138));
-        DrawModeToggle(g, 236, 153, 98, 18);
+        float breakdownBottom = 159 + 49 + rows * 21;
+        DrawDivider(g, 159);
+        OverlayAppearance.CardLabel(g, "上下文构成（估算）", new RectangleF(16, 165, 190, 22), 12, OverlayAppearance.Ink, FontStyle.Bold);
+        DrawModeToggle(g, 221, 164, 123, 24);
 
         System.Collections.IList breakdown = OverlayAppearance.List(health, "context_breakdown");
-        DrawSegmentedBar(g, new RectangleF(26, 176, 308, 5), breakdown, window, used);
+        DrawSegmentedBar(g, new RectangleF(16, 194, 328, 5), breakdown, window, used);
 
-        int rowStart = 187;
+        int rowStart = 204;
         if (breakdown == null || breakdown.Count == 0)
         {
-            OverlayAppearance.CardLabel(g, "等待会话上下文数据…", new RectangleF(26, rowStart, 308, 17), 10.5f, OverlayAppearance.CardMuted);
+            OverlayAppearance.CardLabel(g, "暂无构成数据", new RectangleF(16, rowStart, 328, 19), 11.5f, OverlayAppearance.CardMuted);
         }
         else
         {
@@ -692,43 +730,43 @@ internal sealed class HoverCard : HandoffCard
                 if (item == null) continue;
                 int col = i % 2;
                 int r = i / 2;
-                float cx = col == 0 ? 26 : 188;
-                float cy = rowStart + r * 19;
+                float cx = col == 0 ? 16 : 186;
+                float cy = rowStart + r * 21;
                 Color dotColor = OverlayAppearance.CategoryColor(OverlayAppearance.Text(item, "key"));
                 using (Brush dot = new SolidBrush(dotColor)) g.FillEllipse(dot, cx, cy + 5.5f, 6, 6);
                 OverlayAppearance.CardLabel(g, OverlayAppearance.Text(item, "label"),
-                                           new RectangleF(cx + 10, cy, 68, 17), 11, Color.FromArgb(178, 184, 194));
+                                           new RectangleF(cx + 10, cy, 74, 19), 11.5f, OverlayAppearance.CardMuted);
                 OverlayAppearance.CardLabel(g, FormatCategoryValue(item),
-                                           new RectangleF(cx + 76, cy, 70, 17), 11, OverlayAppearance.Ink, FontStyle.Regular, StringAlignment.Far);
+                                           new RectangleF(cx + 84, cy, 74, 19), 11.5f, OverlayAppearance.Ink, FontStyle.Regular, StringAlignment.Far);
             }
         }
 
-        // 5. Modular Context Trend Tile
-        float trendY = breakdownTile.Bottom + 8;
-        RectangleF trendTile = new RectangleF(16, trendY, 328, 68);
-        OverlayAppearance.CardBox(g, trendTile, 9, OverlayAppearance.CardTile, OverlayAppearance.CardOutline);
+        float trendY = breakdownBottom + 8;
+        DrawDivider(g, trendY);
         string reqs = OverlayAppearance.Text(health, "request_count");
-        OverlayAppearance.CardLabel(g, "上下文趋势", new RectangleF(26, trendY + 6, 90, 16), 11, OverlayAppearance.CardMuted);
-        OverlayAppearance.CardLabel(g, (reqs.Length > 0 ? reqs : "0") + " 次请求",
-                                   new RectangleF(224, trendY + 6, 110, 16), 10.5f, Color.FromArgb(132, 136, 146), FontStyle.Regular, StringAlignment.Far);
-        DrawTrendChart(g, new RectangleF(26, trendY + 24, 308, 36),
+        OverlayAppearance.CardLabel(g, "上下文趋势", new RectangleF(16, trendY + 6, 110, 20), 12, OverlayAppearance.Ink, FontStyle.Bold);
+        OverlayAppearance.CardLabel(g, reqs.Length > 0 ? reqs + " 次请求" : "",
+                                   new RectangleF(234, trendY + 6, 110, 20), 11.5f, OverlayAppearance.CardMuted, FontStyle.Regular, StringAlignment.Far);
+        DrawTrendChart(g, new RectangleF(16, trendY + 27, 328, 38),
                        OverlayAppearance.List(health, "context_trend"),
                        OverlayAppearance.List(health, "compaction_markers"),
                        window);
 
-        // 6. Classic Footer: "下一个会话  [ → Title V1 ]  [ 交接 ]"
-        float dividerY = trendTile.Bottom + 9;
-        using (Pen sep = new Pen(OverlayAppearance.CardOutline)) g.DrawLine(sep, 1, dividerY, HoverWidth - 1, dividerY);
+        float dividerY = trendY + 68 + 9;
+        DrawDivider(g, dividerY);
         float footerY = dividerY + 8;
-        OverlayAppearance.CardLabel(g, "下一个会话", new RectangleF(16, footerY, 64, 26), 11, OverlayAppearance.CardMuted);
-        RectangleF targetBox = new RectangleF(82, footerY, 200, 26);
-        OverlayAppearance.CardBox(g, targetBox, 8, OverlayAppearance.CardTile, OverlayAppearance.CardOutline);
-        targetBox.Inflate(-8, 0);
+        OverlayAppearance.CardLabel(g, "新会话", new RectangleF(16, footerY, 52, 30), 11.5f, OverlayAppearance.CardMuted);
         string nextTitle = OverlayAppearance.Text(snapshot, "next_title");
-        OverlayAppearance.CardLabel(g, nextTitle.Length == 0 ? "—" : "→ " + nextTitle, targetBox, 11.5f, OverlayAppearance.Ink);
+        OverlayAppearance.CardLabel(g, nextTitle.Length == 0 ? "标题待确认" : nextTitle,
+                                   new RectangleF(71, footerY, 201, 30), 12, OverlayAppearance.Ink);
     }
 
-    private string BuildSubtitle(Dictionary<string, object> health, string state)
+    private static void DrawDivider(Graphics g, float y)
+    {
+        using (Pen line = new Pen(OverlayAppearance.CardOutline)) g.DrawLine(line, 16, y, 344, y);
+    }
+
+    private string BuildSubtitle(Dictionary<string, object> health)
     {
         List<string> parts = new List<string>();
         string model = OverlayAppearance.FormatModelLabel(health);
@@ -739,18 +777,15 @@ internal sealed class HoverCard : HandoffCard
         {
             parts.Add((turns.Length > 0 ? turns : "0") + " 轮 · " + (steps.Length > 0 ? steps : "0") + " 步");
         }
-        if (state == "red") parts.Add("本轮结束后交接");
-        else if (state == "orange") parts.Add("当前步骤收尾后可压缩");
-        if (parts.Count == 0) return state == "green" ? "当前会话可继续工作" : "等待会话状态更新";
+        if (OverlayAppearance.Text(health, "handoff_pending") == "True") parts.Add("本轮结束后可手动交接");
+        if (parts.Count == 0) return "等待读取当前会话";
         return string.Join("  ·  ", parts.ToArray());
     }
 
-    private static void DrawMetricTile(Graphics g, float x, float y, float w, float h, string name, string value)
+    private static void DrawMetric(Graphics g, float x, float y, float width, string name, string value)
     {
-        OverlayAppearance.CardBox(g, new RectangleF(x, y, w, h), 9, OverlayAppearance.CardTile, OverlayAppearance.CardOutline);
-        OverlayAppearance.CardLabel(g, name, new RectangleF(x + 10, y + 5, w - 20, 15), 10.5f, OverlayAppearance.CardMuted);
-        OverlayAppearance.CardLabel(g, value, new RectangleF(x + 10, y + 21, w - 20, 20), value.Length > 6 ? 12 : 14.5f,
-                                   OverlayAppearance.Ink, FontStyle.Bold);
+        OverlayAppearance.CardLabel(g, name, new RectangleF(x, y, width, 17), 11.5f, OverlayAppearance.CardMuted);
+        OverlayAppearance.CardLabel(g, value, new RectangleF(x, y + 18, width, 22), 14, OverlayAppearance.Ink, FontStyle.Bold);
     }
 
     private static void DrawMeter(Graphics g, RectangleF track, double? ratio, Color fill)
@@ -775,12 +810,12 @@ internal sealed class HoverCard : HandoffCard
             modeRects[i] = r;
             if (displayMode == i)
             {
-                OverlayAppearance.CardBox(g, r, 4, OverlayAppearance.CardOutline, Color.Empty);
-                OverlayAppearance.CardLabel(g, labels[i], r, 9.5f, OverlayAppearance.Ink, FontStyle.Bold, StringAlignment.Center);
+                OverlayAppearance.CardBox(g, r, 4, OverlayAppearance.CardTile, OverlayAppearance.CardOutline);
+                OverlayAppearance.CardLabel(g, labels[i], r, 11.5f, OverlayAppearance.Ink, FontStyle.Bold, StringAlignment.Center);
             }
             else
             {
-                OverlayAppearance.CardLabel(g, labels[i], r, 9.5f, OverlayAppearance.CardMuted, FontStyle.Regular, StringAlignment.Center);
+                OverlayAppearance.CardLabel(g, labels[i], r, 11.5f, OverlayAppearance.CardMuted, FontStyle.Regular, StringAlignment.Center);
             }
         }
     }

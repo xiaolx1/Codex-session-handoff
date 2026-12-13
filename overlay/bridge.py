@@ -20,33 +20,49 @@ def server(host):
     return SERVERS[host]
 
 
-def codex_source(title, rows):
+def codex_source(title, rows, *, chat_header=False):
     """Only an exact, unique title may select a source without user input."""
+    desktop = [row for row in rows
+               if not row.get('attached_thread_parent_id')
+               and (row.get('source') == 'vscode' or row.get('originator') == 'Codex Desktop')]
     raw = title.strip().casefold()
-    hint = re.sub(r'\s+[-–—|]\s+codex$', '', raw)
-    matches = []
-    if hint and hint != 'codex':
-        matches = [row for row in rows if row['display_title'].strip().casefold() in (raw, hint)]
+    trusted = chat_header is True
+    hint = raw if trusted else re.sub(r'\s+[-–—|]\s+codex$', '', raw)
+    shell = not hint or (not trusted and hint == 'codex')
+    matches = [] if shell else [
+        row for row in desktop if row['display_title'].strip().casefold() in (raw, hint)]
     if len(matches) == 1:
-        return matches[0], []
-    candidates = matches or rows
+        return matches[0], [], None
+    reason = 'duplicate' if matches else 'shell' if shell else 'unknown'
+    candidates = matches or desktop
     return None, [{key: row.get(key) for key in ('id', 'display_title', 'cwd', 'project_id', 'updated_at')}
-                  for row in candidates]
+                  for row in candidates], reason
 
 
-def status(host, title='', session_id=None, *, defer=None, source_token=None):
+def check_codex_source(title, rows, session_id, *, chat_header=False):
+    match, _, _ = codex_source(title, rows, chat_header=chat_header)
+    if not match or match['id'] != session_id:
+        raise ValueError('当前会话已变化或有重名，请重新选择原会话。')
+
+
+def status(host, title='', session_id=None, *, defer=None, source_token=None, chat_header=False, host_title=None):
     module = server(host)
     resolution = 'id'
     rows = module.list_threads()
-    desktop = [row for row in rows if row.get('source') == 'vscode' or row.get('originator') == 'Codex Desktop']
+    if host_title is not None:
+        check_codex_source(host_title, rows, session_id, chat_header=chat_header)
+        resolution = 'title'
     if not session_id:
-        if not desktop:
-            raise ValueError('未找到可交接的 Codex Desktop 会话')
-        match, choices = codex_source(title, desktop)
+        match, choices, reason = codex_source(title, rows, chat_header=chat_header)
         if not match:
+            message = {
+                'duplicate': '有多个同名会话，请核对目录和会话编号。',
+                'unknown': '未找到标题匹配的会话，请手动选择。',
+                'shell': '未读到当前会话标题，请手动选择。',
+            }[reason] if choices else '暂无可选择的 Codex 会话。'
             return dict(ok=True, id=None, title='', next_title='', resolution='choose', candidates=choices,
                         health={'compression_state': 'gray'}, can_execute=False, source_confirmed=False,
-                        message='请选择要交接的源会话')
+                        choice_reason=reason, message=message)
         resolution = 'title'
         session_id = match['id']
     options = {'thread_id': session_id, 'enabled': defer}
@@ -70,7 +86,9 @@ def status(host, title='', session_id=None, *, defer=None, source_token=None):
 def dispatch(args):
     if args.command in ('status', 'defer', 'undefer'):
         pending = None if args.command == 'status' else args.command == 'defer'
-        return status(args.host, getattr(args, 'title', None) or '', args.id, defer=pending, source_token=args.source_token)
+        return status(args.host, getattr(args, 'title', None) or '', args.id, defer=pending,
+                      source_token=args.source_token, chat_header=args.chat_header,
+                      host_title=getattr(args, 'host_title', None))
     module = server(args.host)
     if args.command == 'progress':
         data = module.handoff_progress(args.id, resume_archive=True) if args.id else module.latest_handoff_progress()
@@ -88,11 +106,7 @@ def dispatch(args):
     if args.source_token:
         options['source_token'] = args.source_token
     if args.host_title is not None:
-        desktop = [row for row in module.list_threads()
-                   if row.get('source') == 'vscode' or row.get('originator') == 'Codex Desktop']
-        match, _ = codex_source(args.host_title, desktop)
-        if not match or match['id'] != args.id:
-            raise ValueError('源会话已变化或标题重复，请重新选择')
+        check_codex_source(args.host_title, module.list_threads(), args.id, chat_header=args.chat_header)
     create = args.command == 'execute'
     if create and args.retry_only:
         options['retry_only'] = True
@@ -102,9 +116,9 @@ def dispatch(args):
     if create:
         confirmed = data.get('delivery_confirmed', False)
         if data.get('turn_completed'):
-            message = '首轮已确认接手'
+            message = '新会话已接手'
         else:
-            message = ('交接包已到达新会话' if confirmed else '交接包已入队，等待新会话接收')
+            message = '新会话已收到交接文档' if confirmed else '正在等待新会话接收交接文档'
         if data.get('archive_message'):
             message += '。' + data['archive_message']
         return dict(ok=ok, mode='created' if data.get('url') else 'error',
@@ -135,9 +149,12 @@ def parser():
         sub.add_argument('--source-token')
         if command == 'status':
             sub.add_argument('--title')
+        if command in ('defer', 'undefer', 'preview', 'execute'):
+            sub.add_argument('--host-title')
+        if command in ('status', 'defer', 'undefer', 'preview', 'execute'):
+            sub.add_argument('--chat-header', action='store_true')
         if command in ('status', 'defer', 'undefer', 'progress'):
             continue
-        sub.add_argument('--host-title')
         if command == 'execute':
             sub.add_argument('--retry-only', action='store_true')
         sub.add_argument('--target-title')
@@ -170,7 +187,8 @@ def main():
         for line in sys.stdin:
             def probe():
                 request = json.loads(line)
-                return status(request['host'], request.get('title') or '', request.get('id'))
+                return status(request['host'], request.get('title') or '', request.get('id'),
+                              chat_header=request.get('chat_header'))
             print(json.dumps(guarded(probe), ensure_ascii=False), flush=True)
         return 0
     result = guarded(lambda: dispatch(args))
