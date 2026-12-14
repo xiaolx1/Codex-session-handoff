@@ -2,12 +2,14 @@
 import importlib.util
 import json
 import os
+import queue
 import re
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -58,6 +60,12 @@ for line in sys.stdin:
             continue
         result = {'turn': {'id': 'turn-1'}}
         print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)
+        gate = os.environ.get('STUB_TURN_GATE')
+        if gate:
+            for _ in range(240):
+                if Path(gate).is_file():
+                    break
+                time.sleep(.05)
         print(json.dumps({'jsonrpc': '2.0', 'method': 'turn/completed', 'params': {'threadId': request['params']['threadId'],
                   'turn': {'id': 'turn-1', 'status': os.environ.get('STUB_TURN_STATUS', 'completed')}}}), flush=True)
         continue
@@ -116,7 +124,133 @@ class CodexTests(unittest.TestCase):
         replies = [json.loads(line) for line in process.stdout.splitlines()]
         self.assertEqual(len(replies), len(requests))
         self.assertTrue(all('result' in reply for reply in replies), replies)
-        return [reply['result'] for reply in replies]
+        return [reply['result'] for reply in sorted(replies, key=lambda reply: reply['id'])]
+
+    def pipe(self, command, env, *gates):
+        process = subprocess.Popen([sys.executable, '-B', '-X', 'utf8', *map(str, command)],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   text=True, encoding='utf-8', env=env, cwd=self.directory)
+
+        def close():
+            for gate in gates:
+                gate.touch()
+            process.stdin.close()
+            try:
+                process.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            for reader in readers:
+                reader.join(timeout=2)
+            process.stdout.close()
+            process.stderr.close()
+
+        def read(stream, frames):
+            for line in stream:
+                frames.put(line)
+            frames.put(None)
+
+        outputs = (queue.Queue(), queue.Queue())
+        readers = [threading.Thread(target=read, args=(stream, frames), daemon=True)
+                   for stream, frames in zip((process.stdout, process.stderr), outputs)]
+        for reader in readers:
+            reader.start()
+        self.addCleanup(close)
+        return process, *outputs
+
+    def test_execute_progress_is_read_during_stdio_execution_and_eof_drains(self):
+        create_gate = self.directory / 'create-ready'
+        turn_gate = self.directory / 'turn-ready'
+        env = {**self.environment, 'STUB_START_GATE': str(create_gate), 'STUB_TURN_GATE': str(turn_gate)}
+        process, stdout, _ = self.pipe([PLUGIN / 'bin/server.py'], env, create_gate, turn_gate)
+
+        def send(request_id, name, **arguments):
+            request = {'jsonrpc': '2.0', 'id': request_id, 'method': 'tools/call',
+                       'params': {'name': name, 'arguments': arguments}}
+            process.stdin.write(json.dumps(request) + '\n')
+            process.stdin.flush()
+
+        def read():
+            return json.loads(stdout.get(timeout=6))
+
+        def progress_until(stage, first_id):
+            for request_id in range(first_id, first_id + 80):
+                send(request_id, 'handoff_progress', thread_id='source')
+                response = read()
+                self.assertEqual(response['id'], request_id)
+                data = response['result']['structuredContent']
+                if data.get('stage') == stage:
+                    return data
+                time.sleep(.03)
+            self.fail(f'No live {stage} progress')
+
+        send(1, 'handoff_execute', thread_id='source', target_title='合成目标')
+        send(2, 'handoff_status', thread_id='source')
+        creating = progress_until('create', 100)
+        self.assertEqual((creating['status'], creating['title']), ('running', '合成目标'))
+        self.assertTrue(creating['in_flight'])
+        self.assertFalse(creating['ready'])
+        self.assertFalse({'url', 'needs_retry'} & creating.keys())
+        send(3, 'handoff_progress', thread_id='sibling')
+        other = read()
+        self.assertEqual(other['id'], 3)
+        self.assertTrue(other['result']['isError'])
+        self.assertNotIn('in_flight', other['result']['structuredContent'])
+        create_gate.touch()
+        confirming = progress_until('confirm', 200)
+        self.assertEqual(confirming['status'], 'waiting')
+        self.assertEqual(confirming['started_at'], creating['started_at'])
+        process.stdin.close()
+        with self.assertRaises(queue.Empty):
+            stdout.get(timeout=.2)
+        turn_gate.touch()
+        response = read()
+        self.assertEqual(response['id'], 1)
+        outcome = response['result']['structuredContent']
+        self.assertEqual((outcome['stage'], outcome['status']), ('verify', 'waiting'))
+        self.assertTrue(outcome['turn_completed'])
+        self.assertEqual(read()['id'], 2)
+        self.assertIsNone(stdout.get(timeout=6))
+        self.assertEqual(process.wait(timeout=5), 0)
+
+    def test_native_progress_events_reach_stderr_before_the_only_stdout_result(self):
+        gate = self.directory / 'turn-ready'
+        env = {**self.environment, 'STUB_TURN_GATE': str(gate)}
+        process, stdout, stderr = self.pipe([ROOT / 'overlay/bridge.py', 'execute', '--host', 'codex',
+                                             '--id', 'source', '--target-title', 'PRIVATE_FIXTURE_TITLE',
+                                             '--progress-events'], env, gate)
+        prefix = 'HANDOFF_PROGRESS '
+
+        def event():
+            line = stderr.get(timeout=6)
+            self.assertIsNotNone(line)
+            self.assertTrue(line.startswith(prefix))
+            self.assertTrue(line.isascii())
+            self.assertNotIn('PRIVATE_FIXTURE_TITLE', line)
+            self.assertNotIn('new-thread', line)
+            phase = json.loads(line[len(prefix):])
+            self.assertEqual(phase.keys(), {'stage', 'status', 'message'})
+            return phase['stage'], phase['status']
+
+        self.assertEqual([event() for _ in range(5)], [
+            ('prepare', 'running'), ('create', 'running'), ('configure', 'running'),
+            ('send', 'running'), ('confirm', 'waiting')])
+        with self.assertRaises(queue.Empty):
+            stdout.get(timeout=1)
+        self.assertIsNone(process.poll())
+        gate.touch()
+        self.assertEqual(event(), ('verify', 'running'))
+        outcome = json.loads(stdout.get(timeout=6))
+        self.assertEqual((outcome['stage'], outcome['status']), ('verify', 'waiting'))
+        self.assertTrue(outcome['turn_completed'])
+        self.assertIsNone(stdout.get(timeout=6))
+        self.assertEqual(process.wait(timeout=5), 0)
+
+        plain = subprocess.run([sys.executable, '-B', str(ROOT / 'overlay/bridge.py'), 'execute',
+                                '--host', 'codex', '--id', 'source', '--retry-only'],
+                               capture_output=True, encoding='utf-8', timeout=10, env=env, cwd=self.directory)
+        self.assertNotIn(prefix, plain.stderr)
+        self.assertEqual(len(plain.stdout.splitlines()), 1)
 
     def save_archive_receipt(self, **overrides):
         store = codex.handoff_store()
@@ -538,6 +672,13 @@ class CodexTests(unittest.TestCase):
         ignored = self.mcp([request], env=dict(self.environment, STUB_IGNORE_PROJECT='1'))[0]['structuredContent']
         self.assertEqual(ignored['threadId'], 'new-thread')
         self.assertFalse(ignored['queued'])
+        self.assertFalse(ignored['project_confirmed'])
+        self.assertEqual((ignored['stage'], ignored['status']), ('configure', 'blocked'))
+        lookup = ('tools/call', {'name': 'handoff_progress', 'arguments': {'thread_id': 'source'}})
+        blocked = self.mcp([lookup])[0]['structuredContent']
+        self.assertFalse(blocked['project_confirmed'])
+        self.assertEqual((blocked['stage'], blocked['status']), ('configure', 'blocked'))
+        self.assertEqual(blocked['url'], ignored['url'])
         self.assertNotIn('"turn/start"', self.trace.read_text(encoding='utf-8'))
         self.assertNotIn('"queue"', self.trace.read_text(encoding='utf-8'))
         for receipt in (self.directory / 'session-handoff' / 'deliveries').glob('*.json'):
@@ -579,6 +720,8 @@ class CodexTests(unittest.TestCase):
                                ('new-thread', r'C:\Project', str(target_log), 'project', 0))
         pending = progress()
         self.assertEqual(pending['url'], 'codex://threads/new-thread')
+        self.assertEqual((pending['stage'], pending['status']), ('send', 'waiting'))
+        self.assertTrue(codex.valid_started_at(pending['started_at']))
         self.assertFalse(pending['ready'])
         self.assertFalse(pending['archived'])
         turn = next(entry for entry in map(json.loads, self.trace.read_text(encoding='utf-8').splitlines())
@@ -589,23 +732,31 @@ class CodexTests(unittest.TestCase):
                                           for event in events), encoding='utf-8')
         user = {'type': 'user_message', 'message': prompt, 'turn_id': 'turn-1'}
         write_target(user)
-        self.assertIn('首轮', progress()['message'])
+        received = progress()
+        self.assertIn('首轮', received['message'])
+        self.assertEqual((received['stage'], received['status']), ('confirm', 'waiting'))
         write_target(user, {'type': 'turn_aborted'})
         interrupted = progress()
         self.assertEqual(interrupted['url'], 'codex://threads/new-thread')
+        self.assertEqual((interrupted['stage'], interrupted['status']), ('confirm', 'retry'))
         self.assertFalse(interrupted['ready'])
         self.assertFalse(interrupted['archived'])
         write_target(user, {'type': 'task_started'}, {'type': 'task_complete'})
         self.assertFalse(progress().get('turn_completed', False))
         write_target(user, {'type': 'task_complete', 'turn_id': 'turn-1', 'last_agent_message': '已接手'})
-        self.assertIn('原会话暂时保留', progress()['message'])
+        on_sidebar = progress()
+        self.assertIn('原会话暂时保留', on_sidebar['message'])
+        self.assertEqual((on_sidebar['stage'], on_sidebar['status']), ('sidebar', 'waiting'))
         with patch.dict(os.environ, {'CODEX_HOME': str(self.directory)}), \
              patch.object(codex, 'sidebar_confirmation', return_value=(True, '原项目测试')):
-            self.assertIn('等待原会话归档', codex.handoff_progress('source')['message'])
+            archive = codex.handoff_progress('source')
+            self.assertIn('等待原会话归档', archive['message'])
+            self.assertEqual((archive['stage'], archive['status']), ('archive', 'waiting'))
         with closing(sqlite3.connect(self.db)) as connection, connection:
             connection.execute("UPDATE threads SET project_id='other' WHERE id='new-thread'")
         pending = progress()
         self.assertFalse(pending['project_confirmed'])
+        self.assertEqual((pending['stage'], pending['status']), ('configure', 'waiting'))
         self.assertNotIn('url', pending)
         self.assertIn('原项目', pending['message'])
         with closing(sqlite3.connect(self.db)) as connection, connection:

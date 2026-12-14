@@ -2,11 +2,13 @@
 
 [中文](README.md) · English
 
-**Hand off a task from the overlay next to the Codex composer.** When a long chat needs a fresh window, click **交接** and check the source chat to continue in a new chat in the same project.
+**Hand off a task from the overlay next to the Codex composer and continue in a new chat in the same project.** The overlay and the **会话交接** panel show the current step, elapsed time, and what the handoff is waiting for.
 
-[Download for Windows x64 · v1.5.1](https://github.com/xiaolx1/Codex-session-handoff/releases/download/v1.5.1/Codex-session-handoff-v1.5.1-windows-x64.zip) · [Release notes](https://github.com/xiaolx1/Codex-session-handoff/releases/tag/v1.5.1)
+[Download for Windows x64 · v1.5.2](https://github.com/xiaolx1/Codex-session-handoff/releases/download/v1.5.2/Codex-session-handoff-v1.5.2-windows-x64.zip) · [Release notes](https://github.com/xiaolx1/Codex-session-handoff/releases/tag/v1.5.2)
 
-![Handoff capsule and hover card (sample data)](docs/overlay-in-composer.png)
+| Progress in the overlay | Panel showing a longer wait |
+| --- | --- |
+| ![Overlay showing the active handoff step and elapsed time](docs/handoff-progress.png) | ![Handoff panel waiting for the new chat to acknowledge the handoff](docs/panel-progress.png) |
 
 ## Install or update
 
@@ -20,7 +22,7 @@ Send this prompt to Codex, approve the installation when prompted, then restart 
 
 **Option 2 · Run the one-click installer**
 
-[Download the Windows x64 ZIP](https://github.com/xiaolx1/Codex-session-handoff/releases/download/v1.5.1/Codex-session-handoff-v1.5.1-windows-x64.zip), extract the entire archive, double-click `Install.cmd`, then restart Codex Desktop.
+[Download the Windows x64 ZIP](https://github.com/xiaolx1/Codex-session-handoff/releases/download/v1.5.2/Codex-session-handoff-v1.5.2-windows-x64.zip), extract the entire archive, double-click `Install.cmd`, then restart Codex Desktop.
 
 By default, the overlay starts when you sign in to Windows. Right-click the capsule and select **开机自启** to toggle this setting. To launch it manually, open **Codex Session Handoff** from the Start menu.
 
@@ -28,9 +30,12 @@ By default, the overlay starts when you sign in to Windows. Right-click the caps
 
 1. **Check context usage.** The capsule shows the percentage of context used and the number of compactions. Hover to see remaining context, the first reading after compaction, recent cache hit rate, and average uncached input. To flag a chat for later, right-click and select **标记待交接**. Select **取消待交接** to remove the reminder.
 2. **Check the source.** Click **交接** and review the source chat and proposed title, such as “Report export V1”. If the overlay cannot read the active chat title or finds a duplicate, select the source by project folder and chat ID. Choose a regular handoff, a phase wrap-up, or an early stop to record failed attempts. Review the preview, then click **创建并交接** to create the chat.
-3. **Resume work.** The new chat briefly confirms the goal, constraints, and next step, then waits for your instructions. Right-click the capsule and select **查看上次交接** to check progress. If **继续交接** appears, click it to retry in the same destination chat.
+3. **Follow progress.** The four steps are Prepare, Create, Acknowledge, and Wrap up (**整理 → 创建 → 接手 → 收尾**). The panel shows total elapsed time and time on the current step as they count up. After 30 seconds on one step, it displays **等待较久** to flag the longer wait. If progress is temporarily unavailable, use **刷新状态** at the top right of the panel. When **继续交接** appears, use it to resume the handoff in the same destination chat.
+4. **Open the new chat.** The new chat confirms the goal, constraints, and next step, then waits for your instructions. To revisit the handoff, right-click the capsule and choose **查看上次交接**. Use **打开新会话** when the link is available.
 
-You can also ask Codex to hand off the current task. To add a note, edit the handoff, or choose a different model, open the **会话交接** panel and expand **更多设置与预览**.
+You can also ask Codex to hand off the current task. In the **会话交接** panel, choose **交接到新会话**, review the details, then click **确认创建**. Expand **更多设置与预览** to add a note, edit the handoff, or choose a different model.
+
+![Capsule and hover card showing context usage, compactions, and trends](docs/overlay-in-composer.png)
 
 ## How handoffs work
 

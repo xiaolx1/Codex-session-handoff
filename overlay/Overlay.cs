@@ -662,6 +662,7 @@ internal sealed class Overlay : FloatingCard
 
 internal sealed class Bridge : IDisposable
 {
+    private const string ProgressPrefix = "HANDOFF_PROGRESS ";
     private readonly string python, script;
     private readonly object gate = new object();
     private Process statusProcess;
@@ -684,7 +685,8 @@ internal sealed class Bridge : IDisposable
         return quoted.ToString();
     }
 
-    private Process Start(IEnumerable<string> args, bool input)
+    private Process Start(IEnumerable<string> args, bool input, Action<Dictionary<string, object>> progress = null,
+                          TaskCompletionSource<bool> stderrClosed = null)
     {
         string arguments = "-B -X utf8 " + Quote(script) + " " + string.Join(" ", args.Select(Quote));
         ProcessStartInfo info = new ProcessStartInfo(python, arguments) {
@@ -693,7 +695,22 @@ internal sealed class Bridge : IDisposable
         };
         info.EnvironmentVariables["CODEX_HANDOFF_SIDEBAR_PROBE"] = Application.ExecutablePath;
         Process process = Process.Start(info);
-        process.ErrorDataReceived += delegate { }; // Drain diagnostics without logging private chat data.
+        process.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs entry)
+        {
+            if (entry.Data == null)
+            {
+                if (stderrClosed != null) stderrClosed.TrySetResult(true);
+                return;
+            }
+            if (progress == null || !entry.Data.StartsWith(ProgressPrefix, StringComparison.Ordinal)) return;
+            try
+            {
+                var update = Parse(entry.Data.Substring(ProgressPrefix.Length));
+                if (update != null) progress(update);
+            }
+            catch (ArgumentException) { }
+            catch (InvalidOperationException) { }
+        }; // Drain diagnostics without logging private chat data.
         process.BeginErrorReadLine();
         return process;
     }
@@ -739,9 +756,10 @@ internal sealed class Bridge : IDisposable
         if (host.ChatHeader) args.Add("--chat-header");
     }
 
-    internal Dictionary<string, object> Command(IEnumerable<string> args)
+    internal Dictionary<string, object> Command(IEnumerable<string> args, Action<Dictionary<string, object>> progress = null)
     {
-        using (Process process = Start(args, false))
+        var stderrClosed = progress == null ? null : new TaskCompletionSource<bool>();
+        using (Process process = Start(args, false, progress, stderrClosed))
         {
             Task<string> read = process.StandardOutput.ReadToEndAsync();
             if (!process.WaitForExit(150000) || !read.Wait(3000))
@@ -749,6 +767,7 @@ internal sealed class Bridge : IDisposable
                 if (!process.HasExited) process.Kill();
                 throw new TimeoutException();
             }
+            if (stderrClosed != null) stderrClosed.Task.Wait(1000);
             return Parse(read.Result);
         }
     }
@@ -782,6 +801,14 @@ internal sealed class ConfirmCard : HandoffCard
     private readonly LinkLabel link, copyLink;
     private Form previewWindow;
     private readonly System.Windows.Forms.Timer progressTimer;
+    private readonly System.Windows.Forms.Timer clockTimer;
+    private readonly Stopwatch handoffClock = new Stopwatch();
+    private string progressStage = "", progressStatus = "";
+    private double? elapsedBeforeOpening;
+    private double stageStartedAt;
+    private int progressRow, progressOperation;
+    private bool showProgress, stageAgeEstimated, receivedProgressMessage;
+    private int ProgressHeight { get { return progressStatus == "done" ? 64 : 88; } }
     private bool checkingProgress, progressComplete, openOnDelivery;
     internal event Action<Dictionary<string, object>> DeliveryResult;
     private string mode, url;
@@ -862,7 +889,9 @@ internal sealed class ConfirmCard : HandoffCard
         FormClosed += delegate { if (previewWindow != null) previewWindow.Close(); };
         progressTimer = new System.Windows.Forms.Timer { Interval = 2000 };
         progressTimer.Tick += async delegate { await RefreshProgress(); };
-        Disposed += delegate { progressTimer.Dispose(); details.Dispose(); };
+        clockTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+        clockTimer.Tick += delegate { InvalidateProgress(); };
+        Disposed += delegate { progressTimer.Dispose(); clockTimer.Dispose(); details.Dispose(); };
         SetMode(mode);
         ActiveControl = title;
         Dictionary<string, object> previous = OverlayAppearance.Map(source, "delivery");
@@ -920,7 +949,7 @@ internal sealed class ConfirmCard : HandoffCard
         Graphics g = args.Graphics;
         g.ScaleTransform(CardScale, CardScale);
         Dictionary<string, object> health = OverlayAppearance.Map(source, "health");
-        string heading = delivered ? "交接进度" : "确认交接";
+        string heading = delivered || submitting && showProgress ? "交接进度" : "确认交接";
         OverlayAppearance.CardLabel(g, heading, new RectangleF(16, 12, 202, 24),
                                    16, OverlayAppearance.Ink, FontStyle.Bold);
         if (!delivered)
@@ -932,6 +961,13 @@ internal sealed class ConfirmCard : HandoffCard
             if (usage.Length > 0)
                 OverlayAppearance.CardLabel(g, "上下文 " + usage, new RectangleF(156, 14, 208, 21),
                     12, OverlayAppearance.CardMuted, FontStyle.Regular, StringAlignment.Far);
+        }
+        if (showProgress)
+        {
+            double elapsed = handoffClock.Elapsed.TotalSeconds;
+            OverlayAppearance.DrawHandoffProgress(g, new RectangleF(16, progressRow, ContentWidth, ProgressHeight),
+                HandoffStep(progressStage), progressStatus, elapsedBeforeOpening.HasValue ? elapsedBeforeOpening + elapsed : null,
+                progressStage.Length > 0 ? (double?)Math.Max(0, elapsed - stageStartedAt) : null, stageAgeEstimated);
         }
     }
 
@@ -955,7 +991,7 @@ internal sealed class ConfirmCard : HandoffCard
     private void ResizeCard()
     {
         int row = 231;
-        if (delivered)
+        if (delivered || submitting && showProgress)
         {
             Arrange(targetLabel, 16, 42, ContentWidth, 24);
             Arrange(originLabel, 16, 71, ContentWidth, 20);
@@ -967,11 +1003,16 @@ internal sealed class ConfirmCard : HandoffCard
             Arrange(evidenceFrame, 16, row + 23, ContentWidth, 56);
             row += 89;
         }
+        if (showProgress)
+        {
+            progressRow = row;
+            row += ProgressHeight + 10;
+        }
         if (delivered || feedback.Text.Length > 0)
         {
             Size size = TextRenderer.MeasureText(feedback.Text, feedback.Font, new Size(Dip(ContentWidth), int.MaxValue),
                                                   TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
-            int linesHeight = Math.Min(110, Math.Max(delivered ? 53 : 22, (int)Math.Ceiling(size.Height / CardScale) + 3));
+            int linesHeight = Math.Min(126, Math.Max(22, (int)Math.Ceiling(size.Height / CardScale) + 3));
             Arrange(feedback, 16, row, ContentWidth, linesHeight);
             row += linesHeight + 10;
         }
@@ -1036,10 +1077,25 @@ internal sealed class ConfirmCard : HandoffCard
         submitting = !onlyPreview;
         cancel.Enabled = !submitting;
         if (submitting && retryOnly) retry.Text = retry.AccessibleName = "正在继续…";
-        if (submitting && !retryOnly) execute.Text = execute.AccessibleName = "正在创建…";
+        if (submitting && !retryOnly) execute.Text = execute.AccessibleName = "交接中…";
         retry.Enabled = execute.Enabled = preview.Enabled = title.Enabled = evidence.Enabled = modes.Enabled = false;
-        ShowMessage(retryOnly ? "正在继续上次交接…" : onlyPreview ? "正在生成预览…" : "正在创建新会话并完成首轮确认…");
+        bool streamProgress = submitting;
+        int operation = ++progressOperation;
         List<string> arguments = Arguments(onlyPreview, retryOnly);
+        if (streamProgress) BeginProgress(retryOnly);
+        else
+        {
+            bool clearProgress = onlyPreview && showProgress;
+            if (clearProgress)
+            {
+                showProgress = false;
+                progressStage = progressStatus = "";
+                handoffClock.Reset();
+                clockTimer.Stop();
+            }
+            UpdateMessage(onlyPreview ? "正在生成预览…" : "正在创建新会话并完成首轮确认…", clearProgress);
+        }
+        if (streamProgress) arguments.Add("--progress-events");
         try
         {
             if (!retryOnly)
@@ -1049,12 +1105,16 @@ internal sealed class ConfirmCard : HandoffCard
                 if (!unchanged || !HasFocusWindow(Native.GetForegroundWindow()) ||
                     OverlayAppearance.Text(source, "source_token").Length == 0)
                 {
+                    if (streamProgress) PauseProgress("blocked");
                     ShowMessage("无法确认原会话。请关闭后重新选择。");
                     return;
                 }
             }
-            Dictionary<string, object> result = await Task.Run(delegate { return bridge.Command(arguments); });
+            Action<Dictionary<string, object>> progress = null;
+            if (streamProgress) progress = delegate(Dictionary<string, object> update) { PostProgress(operation, update); };
+            Dictionary<string, object> result = await Task.Run(delegate { return bridge.Command(arguments, progress); });
             if (IsDisposed) return;
+            progressOperation++;
             string kind = OverlayAppearance.Text(result, "mode");
             if (kind == "created")
             {
@@ -1071,15 +1131,30 @@ internal sealed class ConfirmCard : HandoffCard
                 ShowMessage("预览已生成。已脱敏 " + OverlayAppearance.Text(result, "redacted_count") + " 处。");
                 ShowPreview(OverlayAppearance.Text(result, "handoff_markdown"));
             }
-            else ShowMessage(OverlayAppearance.Text(result, "message"));
+            else
+            {
+                if (streamProgress)
+                {
+                    ApplyProgress(result);
+                    PauseProgress(progressStatus == "retry" ? "retry" : "blocked");
+                }
+                ShowMessage(OverlayAppearance.Text(result, "message"));
+            }
         }
         catch (Exception)
         {
-            if (!IsDisposed) ShowMessage(onlyPreview ? "无法生成预览，请重试。" :
-                "未能确认交接结果。请从浮窗右键菜单查看上次交接进度。");
+            if (!IsDisposed)
+            {
+                if (streamProgress) PauseProgress("connection");
+                string detail = onlyPreview ? "无法生成预览，请重试。" :
+                    "未能确认交接结果。请从浮窗右键菜单查看上次交接进度。";
+                if (streamProgress && receivedProgressMessage) detail = feedback.Text + Environment.NewLine + detail;
+                ShowMessage(detail);
+            }
         }
         finally
         {
+            progressOperation++;
             Busy = submitting = false;
             if (!IsDisposed)
             {
@@ -1089,8 +1164,126 @@ internal sealed class ConfirmCard : HandoffCard
                 execute.Text = execute.AccessibleName = "创建并交接";
                 execute.Enabled = preview.Enabled = title.Enabled =
                     evidence.Enabled = modes.Enabled = !delivered;
+                if (streamProgress && !retryOnly && !delivered)
+                {
+                    targetLabel.Visible = false;
+                    Arrange(originLabel, 16, 43, ContentWidth, 22);
+                    pathLabel.Visible = title.Parent.Visible = titleLabel.Visible = modeLabel.Visible = modes.Visible = preview.Visible = true;
+                    evidenceFrame.Visible = evidenceLabel.Visible = mode == "early_stop";
+                    ResizeCard();
+                }
+                Invalidate();
             }
         }
+    }
+
+    private void BeginProgress(bool retryOnly)
+    {
+        if (!retryOnly)
+        {
+            handoffClock.Restart();
+            elapsedBeforeOpening = 0;
+            progressStage = "prepare";
+            HideWorkInputs();
+            SetTargetTitle(title.Text.Trim());
+        }
+        else handoffClock.Start();
+        stageStartedAt = handoffClock.Elapsed.TotalSeconds;
+        stageAgeEstimated = false;
+        receivedProgressMessage = false;
+        progressStatus = "running";
+        showProgress = true;
+        clockTimer.Start();
+        UpdateMessage(retryOnly ? "正在继续上次交接…" : "正在核对原会话并整理交接文档…", true);
+    }
+
+    private void PostProgress(int operation, Dictionary<string, object> update)
+    {
+        try
+        {
+            BeginInvoke((MethodInvoker)delegate
+            {
+                if (IsDisposed || !submitting || operation != progressOperation) return;
+                if (HandoffStep(OverlayAppearance.Text(update, "stage")) < 0) return;
+                ApplyProgress(update);
+                string message = OverlayAppearance.Text(update, "message");
+                if (message.Length > 0)
+                {
+                    receivedProgressMessage = true;
+                    ShowMessage(message);
+                }
+            });
+        }
+        catch (InvalidOperationException) { } // The form handle disappeared before the update was posted.
+    }
+
+    private static int HandoffStep(string stage)
+    {
+        switch (stage)
+        {
+            case "prepare": return 0;
+            case "create": case "configure": return 1;
+            case "send": case "confirm": return 2;
+            case "verify": case "sidebar": case "archive": case "done": return 3;
+            default: return -1;
+        }
+    }
+
+    private void ApplyProgress(Dictionary<string, object> result)
+    {
+        bool ready = OverlayAppearance.Text(result, "ready") == "True";
+        bool needsRetry = OverlayAppearance.Text(result, "needs_retry") == "True";
+        bool turnCompleted = OverlayAppearance.Text(result, "turn_completed") == "True";
+        string stage = OverlayAppearance.Text(result, "stage");
+        if (ready) stage = "done";
+        if (HandoffStep(stage) < 0)
+        {
+            // Legacy receipts expose milestones, not a stage or timestamp.
+            if (turnCompleted) stage = "archive";
+            else if (OverlayAppearance.Text(result, "delivery_confirmed") == "True" || OverlayAppearance.Text(result, "queued") == "True") stage = "confirm";
+            else stage = progressStage;
+        }
+        string status = OverlayAppearance.Text(result, "status");
+        if (ready || stage == "done") status = "done";
+        else if (needsRetry && status != "blocked") status = "retry";
+        else if (status != "running" && status != "waiting" && status != "blocked" && status != "retry") status = "waiting";
+
+        bool first = !showProgress;
+        if (first) handoffClock.Restart();
+        double elapsed = handoffClock.Elapsed.TotalSeconds;
+        double? started = OverlayAppearance.Number(result, "started_at");
+        double now = (DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+        if (!elapsedBeforeOpening.HasValue && !submitting && status != "done" && started > 0 && started <= now)
+            elapsedBeforeOpening = Math.Max(0, now - started.Value - elapsed);
+        if (stage != progressStage)
+        {
+            progressStage = stage;
+            stageStartedAt = elapsed;
+            stageAgeEstimated = first || !submitting;
+        }
+        progressStatus = status;
+        showProgress = true;
+        if (status == "done" || status == "retry" || status == "blocked") PauseProgress(status);
+        else
+        {
+            handoffClock.Start();
+            clockTimer.Start();
+        }
+        if (first) ResizeCard();
+        InvalidateProgress();
+    }
+
+    private void PauseProgress(string status)
+    {
+        progressStatus = status;
+        handoffClock.Stop();
+        clockTimer.Stop();
+        InvalidateProgress();
+    }
+
+    private void InvalidateProgress()
+    {
+        if (showProgress) Invalidate(new Rectangle(Dip(16), Dip(progressRow), Dip(ContentWidth), Dip(ProgressHeight)));
     }
 
     protected override void OnFormClosing(FormClosingEventArgs args)
@@ -1101,19 +1294,26 @@ internal sealed class ConfirmCard : HandoffCard
 
     private void HideCompletedControls()
     {
-        title.Parent.Visible = titleLabel.Visible = modeLabel.Visible = modes.Visible = false;
-        evidenceFrame.Visible = evidenceLabel.Visible = preview.Visible = execute.Visible = false;
-        pathLabel.Visible = false;
+        HideWorkInputs();
+        execute.Visible = false;
         cancel.Text = cancel.AccessibleName = "关闭";
         if (targetLabel.Text.Length == 0) SetTargetTitle(title.Text.Trim());
     }
 
+    private void HideWorkInputs()
+    {
+        title.Parent.Visible = titleLabel.Visible = modeLabel.Visible = modes.Visible = false;
+        evidenceFrame.Visible = evidenceLabel.Visible = preview.Visible = false;
+        pathLabel.Visible = false;
+    }
+
     private void SetTargetTitle(string value)
     {
-        if (string.Equals(value, targetLabel.Tag as string, StringComparison.Ordinal) ||
-            string.IsNullOrWhiteSpace(value) && targetLabel.Text.Length > 0) return;
+        if (string.IsNullOrWhiteSpace(value)) value = targetLabel.Tag as string ?? "";
+        string caption = (delivered ? "新会话　" : "目标会话　") + (value.Length > 0 ? value : "标题待确认");
+        if (caption == targetLabel.Text && targetLabel.Visible) return;
         targetLabel.Tag = value;
-        targetLabel.Text = "新会话　" + (value.Length > 0 ? value : "标题待确认");
+        targetLabel.Text = caption;
         targetLabel.Visible = true;
         details.SetToolTip(targetLabel, value);
     }
@@ -1138,6 +1338,9 @@ internal sealed class ConfirmCard : HandoffCard
             progressComplete = true;
             progressTimer.Stop();
         }
+        int previousHeight = ProgressHeight;
+        ApplyProgress(result);
+        layoutChanged |= previousHeight != ProgressHeight;
         string message = OverlayAppearance.Text(result, "message");
         UpdateMessage(message.Length > 0 ? message : fallback, layoutChanged);
     }
@@ -1146,6 +1349,7 @@ internal sealed class ConfirmCard : HandoffCard
     {
         if (!Visible || Busy || checkingProgress || progressComplete) return;
         checkingProgress = true;
+        int operation = progressOperation;
         try
         {
             string id = OverlayAppearance.Text(source, "id");
@@ -1153,19 +1357,29 @@ internal sealed class ConfirmCard : HandoffCard
             {
                 return bridge.Command(new[] { "progress", "--host", anchor.Host.Kind, "--id=" + id });
             });
-            if (IsDisposed || Busy) return;
+            if (IsDisposed || Busy || operation != progressOperation) return;
             if (OverlayAppearance.Text(result, "ok") != "True")
             {
                 string problem = OverlayAppearance.Text(result, "message");
-                ShowMessage((problem.Length > 0 ? problem.TrimEnd('。', '！', '？', '.', ' ') + "。" : "暂时无法读取交接进度。") +
-                    "稍后会重新检查。");
+                ShowProgressUnavailable(problem, "reading");
                 return;
             }
             DisplayProgress(result, "正在读取交接进度…");
             OpenWhenDelivered(result);
         }
-        catch (Exception) { if (!IsDisposed) ShowMessage("暂时无法读取交接进度。稍后会重新检查。"); }
+        catch (Exception)
+        {
+            if (!IsDisposed && !Busy && operation == progressOperation) ShowProgressUnavailable("", "reconnecting");
+        }
         finally { checkingProgress = false; }
+    }
+
+    private void ShowProgressUnavailable(string detail, string status)
+    {
+        if (progressStatus == "blocked" || progressStatus == "retry") return;
+        progressStatus = status;
+        InvalidateProgress();
+        if (detail.Length > 0) ShowMessage(detail);
     }
 
     private void OpenWhenDelivered(Dictionary<string, object> result)
@@ -1188,7 +1402,7 @@ internal sealed class ConfirmCard : HandoffCard
 
     private static bool IsHandoffLink(string value)
     {
-        return System.Text.RegularExpressions.Regex.IsMatch(value, @"^codex://threads/[A-Za-z0-9_-]+\z");
+        return !string.IsNullOrEmpty(value) && System.Text.RegularExpressions.Regex.IsMatch(value, @"^codex://threads/[A-Za-z0-9_-]+\z");
     }
 
     private void ShowMessage(string text)

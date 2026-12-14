@@ -19,6 +19,8 @@
     --on-blue: light-dark(#fff, #152843);
     --selection: light-dark(#eaf1fc, #24354e);
     --alert: light-dark(#815400, #e8c076);
+    --danger: light-dark(#a12733, #ffa4ac);
+    --success: light-dark(#236b48, #83d7a9);
     color: var(--ink);
 }
 * { box-sizing: border-box; }
@@ -76,7 +78,7 @@ progress::-webkit-progress-value { background: var(--blue); }
 .compression-light[data-state="orange"] { background: light-dark(#a64b1d, #f5a06e); }
 .compression-light[data-state="red"] { background: light-dark(#af393e, #f28d93); }
 .cache-detail { margin-top: 4px; font-size: 12px; }
-.composer, .progress, details { margin-top: 13px; border-top: 1px solid var(--line); padding-top: 10px; }
+.composer, details { margin-top: 13px; border-top: 1px solid var(--line); padding-top: 10px; }
 label.field { display: grid; gap: 4px; margin-bottom: 9px; min-width: 0; }
 .field input, textarea, select { width: 100%; min-width: 0; }
 textarea { resize: vertical; }
@@ -94,6 +96,27 @@ legend { padding: 0; margin-bottom: 4px; font-size: 12px; }
 .confirm { margin-top: 10px; padding: 9px 11px; background: var(--surface); border-radius: 5px; }
 .destination { display: block; overflow-wrap: anywhere; font-weight: 600; }
 .confirm p, .progress p { margin-top: 4px; overflow-wrap: anywhere; }
+.progress { margin-top: 12px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.progress-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 10px; }
+#progressLabel { color: var(--blue); font-size: 12px; font-weight: 600; }
+.progress[data-status="waiting"] #progressLabel, .progress[data-status="delayed"] #progressLabel,
+.progress[data-status="unavailable"] #progressLabel { color: var(--alert); }
+.progress[data-status="retry"] #progressLabel, .progress[data-status="blocked"] #progressLabel { color: var(--danger); }
+.progress[data-status="done"] #progressLabel { color: var(--success); }
+#progressTitle { margin-top: 2px; color: var(--muted); font-size: 12px; font-weight: 400; }
+.progress-steps { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; padding: 0; margin: 10px 0 8px; list-style: none; }
+.progress-steps li { min-width: 0; color: var(--muted); font-size: 12px; }
+.progress-steps li::before { display: block; height: 4px; margin-bottom: 4px; border-radius: 4px; background: var(--line); content: ''; }
+.progress-steps li[data-step="passed"]::before { background: var(--success); }
+.progress-steps li[aria-current="step"] { color: var(--ink); font-weight: 650; }
+.progress-steps li[aria-current="step"]::before { background: var(--blue); }
+.progress[data-status="waiting"] li[aria-current="step"]::before,
+.progress[data-status="delayed"] li[aria-current="step"]::before,
+.progress[data-status="unavailable"] li[aria-current="step"]::before { background: var(--alert); }
+.progress[data-status="retry"] li[aria-current="step"]::before,
+.progress[data-status="blocked"] li[aria-current="step"]::before { background: var(--danger); }
+.progress-times { display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 6px; color: var(--muted); font-size: 12px; }
+#progressNotice { color: var(--alert); font-size: 12px; }
 #feedback:empty { display: none; }
 #feedback { margin-top: 8px; overflow-wrap: anywhere; }
 #success a { color: var(--blue); text-underline-offset: 3px; }
@@ -119,6 +142,24 @@ legend { padding: 0; margin-bottom: 4px; font-size: 12px; }
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 8a8 8 0 1 0 0 8M20 3v5h-5"/></svg>
     </button>
 </header>
+<section id="progress" class="progress" aria-labelledby="progressHeading" tabindex="-1" hidden>
+    <div id="progressContent" hidden>
+        <div role="status" aria-atomic="true">
+            <div class="progress-head"><h2 id="progressHeading">交接进度</h2><span id="progressLabel"></span></div>
+            <strong id="progressTitle" class="destination" hidden></strong>
+            <p id="progressMessage"></p>
+        </div>
+        <ol id="progressSteps" class="progress-steps" aria-label="交接步骤" role="list">
+            <li>整理</li><li>创建</li><li>接手</li><li>收尾</li>
+        </ol>
+        <div class="progress-times"><span id="progressElapsed" hidden></span><span id="progressStepElapsed" hidden></span></div>
+        <p id="progressNotice" hidden></p>
+    </div>
+    <div class="actions">
+        <div id="success" hidden></div>
+        <button id="retry" hidden>继续交接</button>
+    </div>
+</section>
 <section class="metrics" aria-label="上下文用量">
     <dl class="row">
         <div><dt>当前输入</dt><dd id="input">—</dd></div>
@@ -166,17 +207,6 @@ legend { padding: 0; margin-bottom: 4px; font-size: 12px; }
         </div>
     </section>
 </section>
-<section id="progress" class="progress" aria-labelledby="progressHeading" tabindex="-1" hidden>
-    <div role="status">
-        <h2 id="progressHeading">交接进度</h2>
-        <strong id="progressTitle" class="destination"></strong>
-        <p id="progressMessage"></p>
-    </div>
-    <div class="actions">
-        <div id="success" hidden></div>
-        <button id="retry" hidden>继续交接</button>
-    </div>
-</section>
 <p id="feedback" role="status"></p>
 <details id="drawer"><summary>更多设置与预览</summary><div class="settings">
 <label class="field">原会话<select id="source"><option value="">请选择要交接的会话</option></select></label>
@@ -219,7 +249,7 @@ function rpc(method, params) {
         const id = ++sequence;
         const timer = setTimeout(() => {
             requests.delete(id);
-            reject(Error('宿主响应超时，请检查交接状态'));
+            reject(Object.assign(Error('宿主响应超时，请检查交接状态'), {timedOut:true}));
         }, method === 'tools/call' && params.name === 'handoff_execute' ? 150000 : 30000);
         requests.set(id, {resolve, reject, timer});
         send({id, method, params});
@@ -355,7 +385,9 @@ window.addEventListener('message', event => {
 async function call(name, args = {}) {
     const result = await rpc('tools/call', {name, arguments:args});
     const data = result.structuredContent || {};
-    if (result.isError && !data.url) throw Error(data.error || '操作失败');
+    if (result.isError && !data.url && !(name === 'handoff_execute' && data.stage)) {
+        throw Object.assign(Error(data.error || '操作失败'), {toolError:true});
+    }
     return data;
 }
 
@@ -370,7 +402,21 @@ function lockedSource() {
 
 let awaitingProgress = '';
 let checkingProgress = false;
-const progressReadError = '暂时读不到交接进度。可点右上角刷新重试。';
+let executionInProgress = false;
+let progressRevision = 0;
+let progressView;
+const steps = $('progressSteps').children;
+const stageSteps = new Map([['prepare', 0], ['create', 1], ['configure', 1], ['send', 2],
+    ['confirm', 2], ['verify', 3], ['sidebar', 3], ['archive', 3], ['done', 3]]);
+const stageHeadings = new Map([['prepare', '整理交接内容'], ['create', '创建新会话'], ['configure', '配置新会话'],
+    ['send', '发送交接文档'], ['confirm', '确认新会话接手'], ['verify', '核对交接结果'],
+    ['sidebar', '确认项目侧栏'], ['archive', '收尾并归档原会话'], ['done', '交接完成']]);
+const progressLabels = {running:'进行中', waiting:'正在等待', delayed:'等待较久', unavailable:'进度暂不可读',
+    retry:'需要继续交接', blocked:'需要处理', done:'已完成'};
+const progressReadError = '暂时读不到最新进度。可用右上角刷新。';
+const missingReceipt = '交接记录暂未生成。';
+const interimTitles = new Set(['交接中', '正在交接']);
+const patience = 30000;
 
 function updateCodexLink(data) {
     const complete = data.turn_completed === true && data.project_confirmed !== false;
@@ -389,44 +435,132 @@ function updateCodexLink(data) {
     $('success').hidden = false;
 }
 
-function showProgress(title, message) {
+function setProgressText(id, text, toggle = false) {
+    const element = $(id);
+    if (element.textContent !== text) element.textContent = text;
+    if (toggle) element.hidden = !text;
+}
+
+function duration(ms) {
+    const seconds = Math.max(0, Math.floor(ms / 1000));
+    const minutes = Math.floor(seconds / 60);
+    const hours = Math.floor(minutes / 60);
+    return (hours ? hours + ' 小时 ' : '') + (minutes ? minutes % 60 + ' 分 ' : '') + seconds % 60 + ' 秒';
+}
+
+function paintProgress() {
+    if (!progressView) return;
+    const {stage, status, message, title, startedAt, stageAt, endedAt, seen, readError, uncertain} = progressView;
+    const now = endedAt || Date.now();
+    const elapsed = stageAt == null ? 0 : now - stageAt;
+    const active = status === 'running' || status === 'waiting';
+    const slow = active && elapsed >= patience;
+    const displayStatus = active && (readError || uncertain) ? 'unavailable' : slow ? 'delayed' : status;
+    const heading = status === 'done' ? '交接完成' : stageHeadings.get(stage) || '核对交接进度';
+    const step = stageSteps.get(stage) ?? -1;
     $('progress').hidden = false;
-    if (title && $('progressTitle').textContent !== title) $('progressTitle').textContent = title;
-    if ($('progressMessage').textContent !== message) $('progressMessage').textContent = message;
+    $('progressContent').hidden = false;
+    $('progress').dataset.status = displayStatus;
+    setProgressText('progressHeading', heading);
+    setProgressText('progressLabel', progressLabels[displayStatus]);
+    setProgressText('progressTitle', title, true);
+    setProgressText('progressMessage', message);
+    for (let i = 0; i < steps.length; i += 1) {
+        steps[i].dataset.step = status === 'done' || i < step ? 'passed' : '';
+        if (status !== 'done' && i === step) steps[i].setAttribute('aria-current', 'step');
+        else steps[i].removeAttribute('aria-current');
+    }
+    setProgressText('progressElapsed', startedAt == null ? '' : '总耗时 ' + duration(now - startedAt), true);
+    setProgressText('progressStepElapsed', !active || stageAt == null || slow ? '' : '本步 ' + duration(elapsed), true);
+    let notice = '';
+    if (slow) {
+        notice = seen ? '这一步已等 ' + duration(elapsed) + '。' : '已等 ' + duration(elapsed) + '，宿主还未返回进度。';
+    }
+    if (readError) notice += progressReadError;
+    else if (uncertain) notice += '尚未确认执行结果，正在继续核对。';
+    setProgressText('progressNotice', notice, true);
+}
+
+function updateProgress(data, fallback = {}) {
+    const now = Date.now();
+    const previous = progressView;
+    const status = data.ready === true ? 'done' : data.status === 'blocked' ? 'blocked' : data.needs_retry ? 'retry'
+        : data.status === 'done' ? 'waiting' : Object.hasOwn(progressLabels, data.status) ? data.status
+        : fallback.status || 'waiting';
+    const stage = status === 'done' ? 'done' : data.stage !== 'done' && stageSteps.has(data.stage) ? data.stage
+        : data.turn_completed ? 'verify' : previous?.stage || (data.url ? 'confirm' : '');
+    const timestamp = data.started_at;
+    const terminal = status === 'done' || status === 'blocked' || status === 'retry';
+    const knownStart = !terminal || previous || Number.isFinite(data.completed_at);
+    const startedAt = knownStart && Number.isFinite(timestamp) && timestamp > 0
+        ? Math.min(previous?.startedAt ?? now, timestamp * 1000) : previous?.startedAt;
+    const completion = data.completed_at;
+    const endedAt = terminal ? (Number.isFinite(completion) && completion > 0
+        ? Math.min(now, completion * 1000) : previous?.status === status && previous.endedAt || now) : undefined;
+    const title = interimTitles.has(data.title) ? '' : data.title;
+    progressView = {stage, status, title:title || previous?.title || fallback.title || '',
+        message:data.error || data.message || data.archive_message || fallback.message || '正在核对交接进度。',
+        startedAt, stageAt:previous?.stage === stage ? previous.stageAt : now, endedAt,
+        seen:Boolean(data.stage || previous?.seen), readError:false, uncertain:false, inFlight:data.in_flight === true};
+    paintProgress();
+}
+
+function applyReceipt(data, fromExecute = false) {
+    const wasDelivered = delivered;
+    delivered = wasDelivered || Boolean(data.url || data.needs_retry || (!fromExecute && data.ready !== true));
+    if (delivered && !wasDelivered) $('confirmation').hidden = true;
+    if (data.ready === true) awaitingProgress = '';
+    updateCodexLink(data);
+    $('retry').hidden = !data.needs_retry || data.ready === true;
+    controls();
 }
 
 async function checkProgress(selected = awaitingProgress) {
-    if (!hostReady || !selected || checkingProgress || busy || !validSource()) return;
+    if (!hostReady || selected !== source || checkingProgress || (busy && !executionInProgress) || !validSource()) return;
     const version = generation;
+    const revision = progressRevision;
+    const currentRequest = () => version === generation && revision === progressRevision && selected === source;
     checkingProgress = true;
     try {
         const data = await call('handoff_progress', {[sourceKey]:selected});
-        if (busy || version !== generation || selected !== source) return;
-        if (!data.message || !data.title) return;
-        const wasDelivered = delivered;
-        delivered = wasDelivered || data.ready !== true;
-        if (delivered && !wasDelivered) $('confirmation').hidden = true;
-        awaitingProgress = data.ready === true ? '' : selected;
-        showProgress(data.title, data.message);
-        updateCodexLink(data);
-        if ($('feedback').textContent === progressReadError) $('feedback').textContent = '';
-        $('retry').hidden = !data.needs_retry || data.ready === true;
-        controls();
-    } catch (error) {
-        // No receipt is expected before the first handoff. Keep polling only for a known delivery.
-        if (version === generation && selected === source) {
-            if (error.message === '交接记录暂未生成。' && !delivered && !latest.delivery) awaitingProgress = '';
-            else if (delivered || latest.delivery || awaitingProgress) $('feedback').textContent = progressReadError;
+        if (!currentRequest() || (data.source_id && data.source_id !== selected) || !data.message || (!data.title && !data.stage)) return;
+        if (executionInProgress && !data.in_flight && data.needs_retry) return;
+        awaitingProgress = selected;
+        if (data.in_flight) {
+            updateProgress({...data, ready:false, needs_retry:false});
             controls();
         }
+        else {
+            updateProgress(data);
+            applyReceipt(data);
+        }
+    } catch (error) {
+        if (!currentRequest() || progressView?.status === 'done') return;
+        if (!progressView) {
+            if (!latest.delivery) return;
+            awaitingProgress = selected;
+            updateProgress({title:latest.delivery.title}, {message:'正在读取已保存的交接记录。'});
+        }
+        if (error.message === missingReceipt && !delivered && !latest.delivery) {
+            if (executionInProgress || (!progressView.inFlight && !progressView.uncertain)) return;
+            progressView.missingReads = (progressView.missingReads || 0) + 1;
+            if (progressView.missingReads < 2) return;
+            awaitingProgress = '';
+            updateProgress({status:'blocked', message:'没有可恢复的交接记录。可核对设置后重新提交。'});
+            controls();
+            return;
+        }
+        if (error.timedOut && executionInProgress && !progressView.seen) return;
+        progressView.readError = true;
+        paintProgress();
     } finally {
         checkingProgress = false;
-        if (selected !== source && validSource()) checkProgress(source);
+        if (version !== generation && validSource()) checkProgress(source);
     }
 }
 
 async function refresh(quiet = false) {
-    if (awaitingProgress || delivered) return checkProgress(source);
+    if (awaitingProgress || delivered || latest.delivery) return checkProgress(source);
     if (!hostReady || busy || polling) return;
     polling = true;
     const version = generation;
@@ -464,8 +598,7 @@ async function run(action) {
         busy = false;
         fields.forEach(control => control.disabled = false);
         controls();
-        if (focusedControl?.id === 'create' && delivered) $('progress').focus();
-        else if (document.activeElement === document.body && !focusedControl?.disabled) focusedControl?.focus();
+        if (document.activeElement === document.body && !focusedControl?.disabled) focusedControl?.focus();
         if (awaitingProgress) checkProgress();
     }
 }
@@ -563,7 +696,8 @@ $('source').onchange = () => {
     $('success').replaceChildren();
     $('success').hidden = true;
     $('progress').hidden = true;
-    $('progressTitle').textContent = $('progressMessage').textContent = '';
+    $('progressContent').hidden = true;
+    progressView = undefined;
     $('replacePreview').hidden = true;
     generation += 1;
     latest = {};
@@ -591,25 +725,45 @@ $('copy').onclick = async () => {
     $('feedback').textContent = '已复制交接文档。';
 };
 async function deliver(args) {
-    const title = args.target_title || $('progressTitle').textContent || $('title').value.trim();
+    const selected = args[sourceKey];
+    const version = generation;
+    const stage = args.retry_only ? progressView?.stage || 'confirm' : 'prepare';
+    const title = args.target_title || progressView?.title || $('title').value.trim();
+    const isCurrent = () => version === generation && selected === source;
+    const now = Date.now();
     $('confirmation').hidden = true;
-    showProgress(title, args.retry_only ? '正在继续向同一会话交接…' : '正在请求创建新会话…');
-    awaitingProgress = source;
+    $('retry').hidden = true;
+    progressView = {title, stage, status:'running', startedAt:now, stageAt:now,
+        message:args.retry_only ? '正在继续向同一会话交接。' : '已提交交接请求，等待宿主开始整理。'};
+    paintProgress();
+    $('progress').focus();
+    $('refresh').disabled = false;
+    awaitingProgress = selected;
+    executionInProgress = true;
     let result;
     try {
-        result = await call('handoff_execute', args);
+        const execution = call('handoff_execute', args);
+        checkProgress(selected);
+        result = await execution;
     } catch (error) {
-        showProgress(title, error.message);
+        if (!isCurrent()) return;
+        if (error.toolError) {
+            updateProgress({status:'blocked', message:error.message});
+            if (!delivered) awaitingProgress = '';
+        } else {
+            progressView.status = 'waiting';
+            progressView.uncertain = true;
+            paintProgress();
+        }
         return;
+    } finally {
+        executionInProgress = false;
+        progressRevision += 1;
     }
-    updateCodexLink(result);
-    if (result.url || result.needs_retry) {
-        delivered = true;
-        $('retry').hidden = !result.needs_retry;
-    }
-    const message = result.error || result.message || result.archive_message ||
-        (result.turn_completed ? '新会话已完成首轮接手。' : '正在核对交接进度。');
-    showProgress(result.title || title, message);
+    if (!isCurrent() || progressView.status === 'done') return;
+    updateProgress(result, {title, status:result.error && !result.url ? 'blocked' : 'waiting'});
+    applyReceipt(result, true);
+    if (progressView.status === 'blocked' && !delivered) awaitingProgress = '';
     if (result.warning) $('feedback').textContent = result.warning;
 }
 
@@ -636,14 +790,21 @@ controls();
 (async () => {
     try {
         const data = await rpc('ui/initialize', {protocolVersion:'2026-01-26',
-            appInfo:{name:'codex-handoff',version:'1.5.1'},appCapabilities:{}});
+            appInfo:{name:'codex-handoff',version:'1.5.2'},appCapabilities:{}});
         theme(data.hostContext);
         send({method:'ui/notifications/initialized',params:{}});
         hostReady = true;
         if (validSource()) checkProgress(source);
         setTimeout(() => { if (!latest.current && !sawHostResult) refresh(); }, 300);
-        setInterval(() => { if (!document.hidden) awaitingProgress ? checkProgress() : (!delivered && refresh(Boolean(latest.current))); }, 3000);
-        document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(true); });
+        setInterval(() => { if (!document.hidden && awaitingProgress) checkProgress(); }, 2000);
+        setInterval(() => { if (!document.hidden && !awaitingProgress && !delivered) refresh(Boolean(latest.current)); }, 3000);
+        setInterval(() => { if (!document.hidden && progressView && !progressView.endedAt) paintProgress(); }, 1000);
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden) {
+                paintProgress();
+                refresh(true);
+            }
+        });
     } catch (error) { $('feedback').textContent = error.message; }
 })();
 </script>

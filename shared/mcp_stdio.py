@@ -1,15 +1,20 @@
-"""Synchronous JSON-RPC 2.0 MCP transport with newline and framed input."""
+"""JSON-RPC 2.0 MCP transport with newline and framed input."""
 import json
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from threading import Lock
 
 
 class StdioServer:
     def __init__(self, tools, handler, resources=(), reader=None, server_name='session-handoff',
-                 server_version='1.0.0'):
+                 server_version='1.0.0', *, priority_tool=None):
         self.tools, self.handler = tools, handler
         self.resources, self.reader = list(resources), reader
         self.server_name = server_name
         self.server_version = server_version
+        self.priority_tool = priority_tool
+        self.output_lock = Lock()
 
     def dispatch(self, request):
         method, params = request.get('method'), request.get('params', {})
@@ -27,6 +32,12 @@ class StdioServer:
         raise LookupError('Unknown method')
 
     def run(self):
+        # Codex can read one progress tool while its normal request queue stays serialized.
+        worker = ThreadPoolExecutor(max_workers=1) if self.priority_tool else nullcontext()
+        with worker as executor:
+            self.read_requests(executor)
+
+    def read_requests(self, executor):
         stream = sys.stdin.buffer
         while line := stream.readline():
             try:
@@ -46,16 +57,26 @@ class StdioServer:
                 self.send({'jsonrpc': '2.0', 'id': None, 'error': {'code': -32600, 'message': 'Invalid request'}})
                 continue
             if 'id' not in request: continue
-            response = {'jsonrpc': '2.0', 'id': request['id']}
-            try:
-                response['result'] = self.dispatch(request)
-            except Exception as exc:
-                print(type(exc).__name__, file=sys.stderr)
-                response['error'] = {'code': -32601 if isinstance(exc, LookupError) else -32603,
-                                     'message': 'Method unavailable' if isinstance(exc, LookupError) else 'Request failed'}
-            self.send(response)
+            params = request.get('params')
+            priority = (request['method'] == 'tools/call' and isinstance(params, dict)
+                        and params.get('name') == self.priority_tool)
+            if executor is not None and not priority:
+                executor.submit(self.respond, request)
+            else:
+                self.respond(request)
 
-    @staticmethod
-    def send(response):
-        sys.stdout.buffer.write((json.dumps(response, ensure_ascii=False) + '\n').encode('utf-8'))
-        sys.stdout.buffer.flush()
+    def respond(self, request):
+        response = {'jsonrpc': '2.0', 'id': request['id']}
+        try:
+            response['result'] = self.dispatch(request)
+        except Exception as exc:
+            print(type(exc).__name__, file=sys.stderr)
+            response['error'] = {'code': -32601 if isinstance(exc, LookupError) else -32603,
+                                 'message': 'Method unavailable' if isinstance(exc, LookupError) else 'Request failed'}
+        self.send(response)
+
+    def send(self, response):
+        line = (json.dumps(response, ensure_ascii=False) + '\n').encode('utf-8')
+        with self.output_lock:
+            sys.stdout.buffer.write(line)
+            sys.stdout.buffer.flush()

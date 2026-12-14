@@ -289,6 +289,77 @@ internal static class OverlayAppearance
         using (Brush glow = new SolidBrush(Color.FromArgb(58, color))) g.FillEllipse(glow, x - 7, y - 7, 14, 14);
         using (Brush dot = new SolidBrush(color)) g.FillEllipse(dot, x - 4, y - 4, 8, 8);
     }
+
+    private static readonly string[] HandoffSteps = { "整理", "创建", "接手", "收尾" };
+
+    internal static void DrawHandoffProgress(Graphics g, RectangleF area, int step, string status,
+                                             double? elapsed, double? stageElapsed, bool observed)
+    {
+        bool done = status == "done";
+        bool longWait = !done && stageElapsed >= 30 && (status == "running" || status == "waiting");
+        string state;
+        Color active = FocusInk;
+        Color success = Light ? Color.FromArgb(24, 103, 65) : Color.FromArgb(134, 218, 175);
+        Color warning = Light ? Color.FromArgb(135, 79, 11) : Color.FromArgb(250, 198, 112);
+        Color danger = Light ? Color.FromArgb(164, 48, 43) : Color.FromArgb(255, 161, 150);
+        switch (status)
+        {
+            case "done": state = "交接完成"; active = success; break;
+            case "retry": state = "等待操作"; active = warning; break;
+            case "blocked": state = "交接受阻"; active = danger; break;
+            case "connection": state = "连接中断，结果待核对"; active = danger; break;
+            case "reconnecting":
+            case "reading": state = "进度暂时读不到，正在重试"; active = warning; break;
+            default:
+                state = longWait ? "这一步已等待较久" : status == "waiting" ? "等待确认" : "正在进行";
+                if (longWait) active = warning;
+                break;
+        }
+
+        if (SystemInformation.HighContrast) active = SystemColors.WindowText;
+        CardBox(g, area, 9, CardTile, CardOutline);
+        CardLabel(g, state, new RectangleF(area.X + 12, area.Y + 5, area.Width - 125, 21),
+                  11.5f, active, FontStyle.Bold);
+        if (elapsed.HasValue)
+            CardLabel(g, "已用 " + FormatDuration(elapsed.Value), new RectangleF(area.Right - 112, area.Y + 5, 100, 21),
+                      11, Ink, FontStyle.Regular, StringAlignment.Far);
+
+        float spacing = area.Width / HandoffSteps.Length;
+        float lineY = area.Y + 35;
+        float first = area.X + spacing / 2;
+        using (Pen completed = new Pen(active, 1.5f))
+        using (Pen pending = new Pen(CardOutline, 1.5f))
+        using (Brush completedDot = new SolidBrush(active))
+        {
+            for (int i = 1; i < HandoffSteps.Length; i++)
+                g.DrawLine(done || i <= step ? completed : pending, first + (i - 1) * spacing + 7, lineY,
+                           first + i * spacing - 7, lineY);
+            for (int i = 0; i < HandoffSteps.Length; i++)
+            {
+                float center = first + i * spacing;
+                if (i == step && !done) g.DrawEllipse(completed, center - 5, lineY - 5, 10, 10);
+                else if (done || i < step) g.FillEllipse(completedDot, center - 3.5f, lineY - 3.5f, 7, 7);
+                else g.DrawEllipse(pending, center - 3.5f, lineY - 3.5f, 7, 7);
+                CardLabel(g, HandoffSteps[i], new RectangleF(center - spacing / 2, area.Y + 43, spacing, 17),
+                          11, i == step && !done ? active : done || i < step ? Ink : CardMuted,
+                          i == step && !done ? FontStyle.Bold : FontStyle.Regular, StringAlignment.Center);
+            }
+        }
+
+        if (!done)
+        {
+            string timing = stageElapsed.HasValue
+                ? (observed ? "此阶段已观察 " : "此阶段已用 ") + FormatDuration(stageElapsed.Value) : "正在读取当前阶段";
+            CardLabel(g, timing, new RectangleF(area.X + 12, area.Y + 65, area.Width - 24, 17), 10.5f, CardMuted);
+        }
+    }
+
+    private static string FormatDuration(double seconds)
+    {
+        TimeSpan age = TimeSpan.FromSeconds(Math.Floor(seconds));
+        return age.TotalHours >= 1 ? string.Format("{0}:{1:00}:{2:00}", (int)age.TotalHours, age.Minutes, age.Seconds)
+                                   : string.Format("{0}:{1:00}", age.Minutes, age.Seconds);
+    }
 }
 
 internal sealed class CapsuleActionButton : Button

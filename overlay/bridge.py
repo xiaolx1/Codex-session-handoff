@@ -110,7 +110,10 @@ def dispatch(args):
     create = args.command == 'execute'
     if create and args.retry_only:
         options['retry_only'] = True
-    response = module.handle('handoff_execute' if create else 'handoff_preview', options, {})
+    if create and getattr(args, 'progress_events', False):
+        response = module.handle('handoff_execute', options, {}, report=emit_progress)
+    else:
+        response = module.handle('handoff_execute' if create else 'handoff_preview', options, {})
     data = response['structuredContent']
     ok = not response['isError']
     if create:
@@ -121,13 +124,15 @@ def dispatch(args):
             message = '新会话已收到交接文档' if confirmed else '正在等待新会话接收交接文档'
         if data.get('archive_message'):
             message += '。' + data['archive_message']
+        progress = {key: data[key] for key in ('stage', 'status', 'started_at', 'project_confirmed')
+                    if key in data}
         return dict(ok=ok, mode='created' if data.get('url') else 'error',
                     id=data.get('threadId'), title=data.get('title'),
                     url=data.get('url'), queued=data.get('queued', ok), redacted_count=data.get('redacted_count', 0),
                     delivery_confirmed=confirmed, handoff_path=data.get('handoff_path'),
                     turn_completed=data.get('turn_completed', False), needs_retry=data.get('needs_retry', False),
                     model=data.get('model'), reasoning_effort=data.get('reasoning_effort'),
-                    message=data.get('error') or data.get('warning') or data.get('message') or message)
+                    message=data.get('error') or data.get('warning') or data.get('message') or message, **progress)
     if not ok:
         return dict(ok=False, message=data.get('error') or '无法生成交接文档')
     return dict(ok=True, mode='preview',
@@ -157,12 +162,17 @@ def parser():
             continue
         if command == 'execute':
             sub.add_argument('--retry-only', action='store_true')
+            sub.add_argument('--progress-events', action='store_true')
         sub.add_argument('--target-title')
         sub.add_argument('--trigger-type', choices=TRIGGERS)
         sub.add_argument('--max-turns', type=int, choices=range(6, 11), default=8)
         sub.add_argument('--custom-note', default='')
         sub.add_argument('--excluded-attempts', default='')
     return root
+
+
+def emit_progress(progress):
+    print('HANDOFF_PROGRESS ' + json.dumps(progress, ensure_ascii=True), file=sys.stderr, flush=True)
 
 
 def guarded(operation):
@@ -192,6 +202,8 @@ def main():
             print(json.dumps(guarded(probe), ensure_ascii=False), flush=True)
         return 0
     result = guarded(lambda: dispatch(args))
+    if args.command == 'execute' and not result['ok'] and 'stage' not in result:
+        result.update(stage='prepare', status='blocked')
     print(json.dumps(result, ensure_ascii=False))
     return 0 if result['ok'] else 1
 
