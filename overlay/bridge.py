@@ -47,6 +47,7 @@ def check_codex_source(title, rows, session_id, *, chat_header=False):
 
 def status(host, title='', session_id=None, *, defer=None, source_token=None, chat_header=False, host_title=None):
     module = server(host)
+    hook_status = module.delegation.preferences.status()
     resolution = 'id'
     rows = module.list_threads()
     if host_title is not None:
@@ -62,7 +63,7 @@ def status(host, title='', session_id=None, *, defer=None, source_token=None, ch
             }[reason] if choices else '暂无可选择的 Codex 会话。'
             return dict(ok=True, id=None, title='', next_title='', resolution='choose', candidates=choices,
                         health={'compression_state': 'gray'}, can_execute=False, source_confirmed=False,
-                        choice_reason=reason, message=message)
+                        choice_reason=reason, message=message, **hook_status)
         resolution = 'title'
         session_id = match['id']
     options = {'thread_id': session_id, 'enabled': defer}
@@ -76,15 +77,38 @@ def status(host, title='', session_id=None, *, defer=None, source_token=None, ch
     for field in ('model', 'reasoning_effort'):
         if not health.get(field) and current.get(field):
             health[field] = current[field]
+    extra = {key: data[key] for key in ('delegation', 'delegation_source', 'delegation_error') if key in data}
+    preference_status = {**hook_status, **extra}
     return dict(ok=True, id=current['id'], title=shown_title,
                 cwd=cwd, next_title=data['next_title'], resolution=resolution, health=health,
                 can_execute=bool(data.get('source_confirmed')), delivery=data.get('delivery'),
                 source_confirmed=data.get('source_confirmed', False), source_token=current.get('source_token'),
                 project_id=current.get('project_id'),
-                **{key: data[key] for key in ('delegation', 'delegation_source') if key in data})
+                **preference_status)
 
 
 def dispatch(args):
+    if args.command == 'delegation-session':
+        module = server('codex')
+        if not args.id.strip() or not args.source_token.strip() or not args.host_title.strip():
+            raise ValueError('请先确认唯一的当前会话。')
+        rows = module.list_threads()
+        matches = [row for row in rows if row['id'] == args.id]
+        if len(matches) != 1:
+            raise ValueError('当前会话已变化，请重新确认。')
+        source = matches[0]
+        if source.get('attached_thread_parent_id') or str(source.get('source', '')).lstrip().startswith('{"subagent'):
+            raise ValueError('子会话不能修改日常分工。')
+        check_codex_source(args.host_title, rows, args.id, chat_header=args.chat_header)
+        if module.source_token(source) != args.source_token:
+            raise ValueError('当前会话项目或目录已变化，请重新确认。')
+        if args.value is not None:
+            module.delegation.preferences.remember(args.id, args.value == 'on', 'session')
+            state = dict(delegation=args.value == 'on', delegation_source='session')
+        else:
+            state = module.delegation.resolve(source.get('rollout_path') or '', session_id=args.id)
+        preference_status = {**module.delegation.preferences.status(), **state}
+        return dict(ok=True, id=args.id, **preference_status)
     if args.command == 'usage':
         usage = server('codex').get_usage(args.id)
         return dict(ok=False, message=usage['error']) if usage.get('error') else dict(ok=True, usage=usage)
@@ -156,6 +180,13 @@ def parser():
     root = argparse.ArgumentParser()
     subcommands = root.add_subparsers(dest='command', required=True)
     subcommands.add_parser('serve-status')
+    preference = subcommands.add_parser('delegation-session')
+    preference.add_argument('--host', required=True, choices=('codex',))
+    preference.add_argument('--id', required=True)
+    preference.add_argument('--source-token', required=True)
+    preference.add_argument('--host-title', required=True)
+    preference.add_argument('--chat-header', action='store_true')
+    preference.add_argument('--value', choices=('on', 'off'))
     for command in ('usage', 'status', 'defer', 'undefer', 'preview', 'execute', 'progress', 'sweep-archives'):
         sub = subcommands.add_parser(command)
         sub.add_argument('--host', required=True, choices=('codex',))

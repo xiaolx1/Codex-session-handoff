@@ -34,7 +34,7 @@ import delegation
 MONITOR = HealthMonitor.from_environment()
 
 URI = 'ui://session-handoff/panel.html'
-VERSION = '1.5.3'
+VERSION = '1.5.4'
 EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent')
 # The old overlay returned 0 for a matching open chat even when it was absent from the project.
 SIDEBAR_ROW_FOUND = 10
@@ -413,7 +413,7 @@ def validate_delegation(arguments):
 
 def delegation_state(source, arguments):
     # Inheritance is frozen in this thread's native opening, never the mutable task file.
-    return delegation.resolve(source.get('rollout_path') or '', manual=arguments.get('delegation'))
+    return delegation.resolve(source.get('rollout_path') or '', manual=arguments.get('delegation'), session_id=source.get('id'))
 
 
 def get_usage(thread_id):
@@ -1636,6 +1636,10 @@ def execute_locked(arguments, data):
         receipt['phase'] = 'configure'
         report_progress('configure')
         save_delivery_receipt(receipt)
+        try:
+            delegation.preferences.remember(new_id, data['delegation'], 'manual' if data['delegation_source'] == 'manual' else 'inherited')
+        except (OSError, ValueError):
+            print('Daily delegation target preference unavailable; handoff receipt retained.', file=sys.stderr)
         server.send('thread/name/set', {'threadId': new_id, 'name': title})
         apply_settings(server, receipt)
         if project_id and not thread.get('projectId'):

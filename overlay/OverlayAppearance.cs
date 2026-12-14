@@ -692,17 +692,29 @@ internal class HandoffCard : FloatingCard
 internal sealed class HoverCard : HandoffCard
 {
     private const int HoverWidth = UnifiedWidth;
+    private const int MaxHoverHeight = 471; // Eight breakdown items, the session switch, and footer.
     private static int displayMode = 2; // 0 = %, 1 = Tok, 2 = 两者
     private readonly CardButton go;
+    private readonly DelegationSwitch daily;
+    private readonly bool showDaily;
+    private readonly ToolTip dailyTip = new ToolTip();
+    private bool updatingDaily, dailyKnown, dailySaving;
+    private string dailyHint = "正在读取当前会话设置";
+    private int dailyY;
     private Dictionary<string, object> snapshot;
     private int cardHeight;
     private RectangleF[] modeRects = new RectangleF[3];
 
-    internal HoverCard(Dock dock, Dictionary<string, object> snapshot, EventHandler handoff) : base(dock, true, 400)
+    internal HoverCard(Dock dock, Dictionary<string, object> snapshot, EventHandler handoff, Action<bool> dailyChanged = null) : base(dock, true, MaxHoverHeight)
     {
         go = new CardButton("交接", CardScale, primary: true) { TabStop = false };
         go.Click += handoff;
         Controls.Add(go);
+        showDaily = dock.Host.Kind == "codex";
+        daily = new DelegationSwitch(CardScale) { Text = "", Visible = showDaily, TabStop = true,
+            AccessibleName = "子代理，当前会话", AccessibleDescription = "仅对当前会话生效，交接时可单独改。", Enabled = false };
+        daily.CheckedChanged += delegate { if (!updatingDaily && dailyChanged != null) dailyChanged(daily.Checked); };
+        Controls.Add(daily);
         UpdateSnapshot(snapshot);
     }
 
@@ -716,7 +728,9 @@ internal sealed class HoverCard : HandoffCard
         {
             Array.Clear(modeRects, 0, modeRects.Length);
             Arrange(go, 266, 12, 78, 30);
-            cardHeight = 68;
+            dailyY = 72;
+            Arrange(daily, 266, dailyY, 78, 24);
+            cardHeight = showDaily ? 121 : 68;
             Place(AnchorDock, HoverWidth, cardHeight, CardScale, 14);
             Invalidate();
             return;
@@ -724,15 +738,49 @@ internal sealed class HoverCard : HandoffCard
         int rows = BreakdownRowCount();
         int breakdownBottom = 159 + 49 + rows * 21;
         int trendBottom = breakdownBottom + 8 + 68;
-        int footerY = trendBottom + 17;
+        dailyY = OverlayAppearance.Map(snapshot, "health") == null ? 72 : trendBottom + 14;
+        Arrange(daily, 266, dailyY, 78, 24);
+        int footerY = trendBottom + 17 + (showDaily ? 49 : 0);
         Arrange(go, 282, footerY, 62, 30);
-        int nextHeight = OverlayAppearance.Map(snapshot, "health") == null ? 70 : footerY + 37;
+        int nextHeight = OverlayAppearance.Map(snapshot, "health") == null ? (showDaily ? 121 : 70) : footerY + 37;
         if (nextHeight != cardHeight)
         {
             cardHeight = nextHeight;
             Place(AnchorDock, HoverWidth, cardHeight, CardScale, 14);
         }
         Invalidate();
+    }
+
+    internal void UpdateDailyDefault(bool value, bool known, bool saving, string hint, bool eligible = false)
+    {
+        updatingDaily = true;
+        daily.Checked = value;
+        updatingDaily = false;
+        dailyKnown = known;
+        daily.Enabled = eligible;
+        dailySaving = saving;
+        dailyHint = hint ?? "";
+        daily.AccessibleName = "子代理，当前会话，" + (known ? value ? "开" : "关" : "未确认") + (saving ? "，正在保存" : "");
+        const string scope = "仅对当前会话生效，交接时可单独改";
+        dailyTip.SetToolTip(daily, scope + (dailyHint.Length > 0 && dailyHint != scope ? "\n" + dailyHint : ""));
+        Invalidate();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) dailyTip.Dispose();
+        base.Dispose(disposing);
+    }
+
+    private void PaintDailyDefault(Graphics g)
+    {
+        if (!showDaily) return;
+        DrawDivider(g, dailyY - 5);
+        OverlayAppearance.CardLabel(g, "子代理", new RectangleF(16, dailyY, 55, 24), BodyText, OverlayAppearance.Ink);
+        string label = !dailyKnown && !dailySaving ? "当前会话 · 未确认" : "当前会话 · " +
+            (daily.Checked ? "Sol 6.1 中档" : "当前模型独立处理");
+        OverlayAppearance.CardLabel(g, label, new RectangleF(75, dailyY, 190, 24), 11, OverlayAppearance.CardMuted);
+        OverlayAppearance.CardLabel(g, dailyHint, new RectangleF(16, dailyY + 25, 328, 17), 10, OverlayAppearance.CardMuted);
     }
 
     private bool HasSourceChoices()
@@ -823,6 +871,7 @@ internal sealed class HoverCard : HandoffCard
                 OverlayAppearance.CardLabel(g, detail, new RectangleF(16, 43, 328, 18),
                                            11, OverlayAppearance.CardMuted);
             }
+            PaintDailyDefault(g);
             return;
         }
         string heading = OverlayAppearance.Text(health, "handoff_pending") == "True" ? "已标记待交接" : OverlayAppearance.StateTitle(state);
@@ -833,7 +882,7 @@ internal sealed class HoverCard : HandoffCard
         string message = OverlayAppearance.Text(snapshot, "message");
         string subtitle = message.Length == 0 ? BuildSubtitle(health) : message;
         OverlayAppearance.CardLabel(g, subtitle, new RectangleF(34, 35, 310, 17), 11, OverlayAppearance.CardMuted);
-        if (health == null) return;
+        if (health == null) { PaintDailyDefault(g); return; }
 
         double? used = OverlayAppearance.Number(health, "current_input_tokens");
         double? window = OverlayAppearance.Number(health, "model_context_window");
@@ -902,7 +951,8 @@ internal sealed class HoverCard : HandoffCard
                        OverlayAppearance.List(health, "compaction_markers"),
                        window);
 
-        float dividerY = trendY + 68 + 9;
+        PaintDailyDefault(g);
+        float dividerY = trendY + 68 + 9 + (showDaily ? 49 : 0);
         DrawDivider(g, dividerY);
         float footerY = dividerY + 8;
         OverlayAppearance.CardLabel(g, "新会话", new RectangleF(16, footerY, 52, 30), SecondaryText, OverlayAppearance.CardMuted);

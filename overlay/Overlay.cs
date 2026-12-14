@@ -40,6 +40,14 @@ internal sealed class Overlay : FloatingCard
     private readonly Dictionary<string, DateTime> usageCacheAt = new Dictionary<string, DateTime>();
     private ConfirmCard confirm;
     private Dictionary<string, object> lastHandoff;
+    private bool dailyKnown, dailyConfirmed, dailyDesired, dailyWriting;
+    private long dailyRevision, dailySnapshotRevision;
+    private TaskCompletionSource<bool> dailyIdle;
+    private string dailyHook = "pending", dailyHint = "正在读取当前会话设置";
+    private string dailyId = "", dailyToken = "";
+    private bool dailyEligible;
+    private long dailyGeneration;
+
 
     private Overlay(Bridge bridge) : base(true)
     {
@@ -156,7 +164,7 @@ internal sealed class Overlay : FloatingCard
 
     private async void Tick(object sender, EventArgs args)
     {
-        if ((confirm == null || !confirm.Creating) && !changingMarker && restartRequest.WaitOne(0))
+        if ((confirm == null || !confirm.Creating) && !changingMarker && !dailyWriting && restartRequest.WaitOne(0))
         {
             Application.ExitThread();
             return;
@@ -298,6 +306,7 @@ internal sealed class Overlay : FloatingCard
     private void ClearDock()
     {
         chatRevision++;
+        ResetDaily();
         awaitingStableTitle = false;
         dock = null;
         snapshot = null;
@@ -366,6 +375,8 @@ internal sealed class Overlay : FloatingCard
         HostSignal source = dock.Host;
         long revision = chatRevision;
         var previous = snapshot;
+        long defaultRevision = dailyRevision;
+        bool defaultWasWriting = dailyWriting;
         try
         {
             Dictionary<string, object> result = await Task.Run(delegate
@@ -375,12 +386,21 @@ internal sealed class Overlay : FloatingCard
             });
             if (!CurrentChat(source, revision)) return;
             if (result == null) nextStatus = DateTime.MinValue;
-            else if (ReferenceEquals(previous, snapshot)) UpdateStatus(result);
+            else if (ReferenceEquals(previous, snapshot))
+            {
+                if (source.Kind == "codex" && !defaultWasWriting) AcceptDailyStatus(result, defaultRevision);
+                UpdateStatus(result);
+            }
         }
         catch (Exception)
         {
             if (CurrentChat(source, revision))
             {
+                if (source.Kind == "codex" && !dailyKnown && !dailyWriting && defaultRevision == dailyRevision)
+                {
+                    dailyHint = "未能确认当前会话，可在聊天里说“开启子代理”";
+                    UpdateDailyCard();
+                }
                 if (ReferenceEquals(previous, snapshot))
                     UpdateStatus(new Dictionary<string, object> { { "message", "无法读取会话状态，右键可刷新" } });
             }
@@ -406,8 +426,122 @@ internal sealed class Overlay : FloatingCard
         }
     }
 
+    private void ResetDaily()
+    {
+        dailyGeneration++;
+        dailyRevision++;
+        dailySnapshotRevision = dailyRevision;
+        dailyId = dailyToken = "";
+        dailyKnown = dailyConfirmed = dailyDesired = dailyWriting = dailyEligible = false;
+        dailyHook = "pending";
+        dailyHint = "未能确认当前会话，可在聊天里说“开启子代理”";
+        if (dailyIdle != null) dailyIdle.TrySetResult(false);
+        UpdateDailyCard();
+    }
+
+    private void AcceptDailyStatus(Dictionary<string, object> result, long revision)
+    {
+        if (revision != dailyRevision || dailyWriting || result == null) return;
+        string id = OverlayAppearance.Text(result, "id"), token = OverlayAppearance.Text(result, "source_token");
+        if (id != dailyId || token != dailyToken) ResetDaily();
+        dailyId = id;
+        dailyToken = token;
+        dailyEligible = dock != null && dock.Host.Kind == "codex" && id.Length > 0 && token.Length > 0
+            && OverlayAppearance.Text(result, "resolution") == "title"
+            && OverlayAppearance.Text(result, "source_confirmed") == "True";
+        if (!dailyEligible || !result.ContainsKey("delegation") || !(result["delegation"] is bool))
+        {
+            dailyKnown = dailyEligible = false;
+            dailyHint = "未能确认当前会话，可在聊天里说“开启子代理”";
+            UpdateDailyCard();
+            return;
+        }
+        dailyKnown = true;
+        dailySnapshotRevision = dailyRevision;
+        dailyConfirmed = dailyDesired = (bool)result["delegation"];
+        dailyHook = OverlayAppearance.Text(result, "delegation_hook");
+        dailyHint = OverlayAppearance.Text(result, "delegation_error").Length > 0 ? "会话设置读取异常，可在聊天里设置子代理" : "";
+        if (dailyHint.Length > 0) dailyKnown = false;
+        UpdateDailyCard();
+    }
+
+    private void UpdateDailyCard()
+    {
+        foreach (HoverCard card in new[] { hover, fadingHover })
+            if (card != null && !card.IsDisposed)
+                card.UpdateDailyDefault(dailyDesired, dailyKnown, dailyWriting, dailyHint.Length > 0 ? dailyHint :
+                dailyHook == "active" ? "仅对当前会话生效，交接时可单独改" :
+                "若未生效，请在设置 → Hooks 中检查授权", dailyEligible);
+    }
+
+    private async void SetDailyDefault(bool value)
+    {
+        if (!dailyEligible || dock == null || awaitingStableTitle || dailyId != OverlayAppearance.Text(snapshot, "id")
+            || dailyToken != OverlayAppearance.Text(snapshot, "source_token")) { UpdateDailyCard(); return; }
+        dailyDesired = value;
+        dailyRevision++;
+        dailyHint = "正在保存当前会话设置…";
+        UpdateDailyCard();
+        if (dailyWriting) return;
+        dailyWriting = true;
+        dailyIdle = new TaskCompletionSource<bool>();
+        TaskCompletionSource<bool> idle = dailyIdle;
+        long generation = dailyGeneration, chat = chatRevision;
+        HostSignal host = dock.Host;
+        string id = dailyId, token = dailyToken;
+        var titleSource = new Dictionary<string, object>(snapshot);
+        titleSource["resolution"] = "title";
+        try
+        {
+            while (!IsDisposed && generation == dailyGeneration && CurrentChat(host, chat))
+            {
+                long revision = dailyRevision;
+                bool requested = dailyDesired;
+                bool success = false;
+                try
+                {
+                    var arguments = new List<string> { "delegation-session", "--host", "codex", "--id=" + id,
+                        "--source-token=" + token, "--value", requested ? "on" : "off" };
+                    Bridge.AddTitleArguments(arguments, host, titleSource);
+                    var result = await Task.Run(delegate
+                    {
+                        if (!host.StillShowingChat()) return null;
+                        return bridge.Command(arguments);
+                    });
+                    success = OverlayAppearance.Text(result, "ok") == "True"
+                        && OverlayAppearance.Text(result, "id") == id
+                        && OverlayAppearance.Text(result, "delegation_source") == "session"
+                        && OverlayAppearance.Text(result, "delegation") == (requested ? "True" : "False");
+                    if (generation != dailyGeneration || !CurrentChat(host, chat)) return;
+                    if (success) dailyHook = OverlayAppearance.Text(result, "delegation_hook");
+                }
+                catch (Exception) { }
+                if (IsDisposed || generation != dailyGeneration || !CurrentChat(host, chat)) return;
+                if (success) { dailyConfirmed = requested; dailyKnown = true; }
+                if (revision != dailyRevision) continue;
+                if (success) dailyHint = "";
+                else
+                {
+                    dailyDesired = dailyConfirmed;
+                    dailyHint = "保存失败，请重试";
+                }
+                break;
+            }
+        }
+        finally
+        {
+            if (generation == dailyGeneration)
+            {
+                dailyWriting = false;
+                if (!IsDisposed) UpdateDailyCard();
+            }
+            idle.TrySetResult(true);
+        }
+    }
+
     private void UpdateStatus(Dictionary<string, object> result)
     {
+        if (result == null || dailyId.Length > 0 && OverlayAppearance.Text(result, "id") != dailyId) ResetDaily();
         var previous = OverlayAppearance.Map(snapshot, "health");
         var current = OverlayAppearance.Map(result, "health");
         bool changed = OverlayAppearance.CompressionState(previous) != OverlayAppearance.CompressionState(current)
@@ -483,9 +617,10 @@ internal sealed class Overlay : FloatingCard
     {
         if (dock == null || confirm != null || menu.Visible || sources.Visible || selecting || !Bounds.Contains(cursor)) return;
         hover = fadingHover != null && !fadingHover.IsDisposed ? fadingHover
-            : new HoverCard(dock, snapshot, delegate { OpenConfirm("regular", false); });
+            : new HoverCard(dock, snapshot, delegate { OpenConfirm("regular", false); }, SetDailyDefault);
         fadingHover = null;
         hover.UpdateSnapshot(snapshot);
+        UpdateDailyCard();
         hover.Reveal();
     }
 
@@ -685,6 +820,25 @@ internal sealed class Overlay : FloatingCard
         checkingSource = true;
         try
         {
+            if (dailyWriting && dailyIdle != null) await dailyIdle.Task;
+            if (!CurrentChat(original, originalRevision)) return;
+            if (dailySnapshotRevision != dailyRevision)
+            {
+                long preferenceRevision = dailyRevision;
+                var fresh = await Task.Run(delegate
+                {
+                    var status = bridge.Status(original);
+                    return original.StillShowingChat() ? status : null;
+                });
+                if (!CurrentChat(original, originalRevision) || Native.GetForegroundWindow() != original.Window) return;
+                if (fresh == null || OverlayAppearance.Text(fresh, "ok") != "True")
+                {
+                    notices.Show("无法读取最新交接设置，请重试。", this, 3000);
+                    return;
+                }
+                AcceptDailyStatus(fresh, preferenceRevision);
+                UpdateStatus(fresh);
+            }
             if (!await Task.Run(delegate { return original.StillShowingChat(); }) ||
                 !CurrentChat(original, originalRevision) || Native.GetForegroundWindow() != original.Window)
             {
@@ -1386,7 +1540,7 @@ internal sealed class ConfirmCard : HandoffCard
     private void UpdateDelegationHint(bool manual)
     {
         string kind = manual ? "manual" : OverlayAppearance.Text(source, "delegation_source");
-        string origin = kind == "chat" ? "来自聊天" : kind == "inherited" ? "沿用" : kind == "manual" ? "手动" : "默认";
+        string origin = kind == "chat" ? "来自聊天" : kind == "inherited" ? "沿用" : kind == "manual" ? "手动（仅本次）" : kind == "session" ? "当前会话" : "默认";
         delegationHint.Text = origin + " · " + (delegation.Checked
             ? "新会话由 Astra 规划和复核，Sol 6.1 中档执行。"
             : "当前模型独立完成，不派发子智能体。");

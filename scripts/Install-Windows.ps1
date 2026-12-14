@@ -1,13 +1,23 @@
+param(
+    [switch]$NoStart,
+    [switch]$NoShortcuts
+)
 $ErrorActionPreference = 'Stop'
 $python = (Get-Command python.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
-& $python -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)'
+& $python -I -B -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)'
 if ($LASTEXITCODE -ne 0) { throw 'Python 3.10+ is required on PATH.' }
 
 $binary = 'overlay\SessionHandoff-Overlay.exe'
 if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $binary) -PathType Leaf)) {
     throw 'Extract the complete Windows release ZIP before running the installer.'
 }
-$install = Join-Path $env:LOCALAPPDATA 'CodexSessionHandoff\app'
+$install = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'CodexSessionHandoff\app'))
+foreach ($folder in @('codex-handoff', 'shared', 'overlay', 'scripts')) {
+    $sourceFolder = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $folder)).TrimEnd('\') + '\'
+    if (($install.TrimEnd('\') + '\').StartsWith($sourceFolder, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The install directory cannot be inside the extracted package source folders.'
+    }
+}
 $installedBinary = Join-Path $install $binary
 if (Test-Path -LiteralPath $installedBinary -PathType Leaf) {
     $running = Get-Process SessionHandoff-Overlay -ErrorAction SilentlyContinue |
@@ -37,7 +47,7 @@ if ($PSScriptRoot -ne $install) {
 }
 & (Join-Path $install 'scripts\install_codex.ps1')
 $programs = [Environment]::GetFolderPath([Environment+SpecialFolder]::Programs)
-if ($programs -and (Test-Path -LiteralPath $programs)) {
+if (-not $NoShortcuts -and $programs -and (Test-Path -LiteralPath $programs)) {
     try {
         $shell = New-Object -ComObject WScript.Shell
         $shortcut = $shell.CreateShortcut((Join-Path $programs 'Codex Session Handoff.lnk'))
@@ -50,21 +60,25 @@ if ($programs -and (Test-Path -LiteralPath $programs)) {
         Write-Warning "Could not add a Start menu shortcut. To start again, run $install\overlay\start_overlay.cmd."
     }
 }
-& (Join-Path $install 'overlay\start_overlay.ps1') -PythonPath $python
+if (-not $NoStart) {
+    & (Join-Path $install 'overlay\start_overlay.ps1') -PythonPath $python
+}
 $startup = [Environment]::GetFolderPath([Environment+SpecialFolder]::Startup)
-try {
-    if (-not $startup) { throw 'Windows Startup folder is unavailable.' }
-    New-Item -ItemType Directory -Path $startup -Force | Out-Null
-    $shell = New-Object -ComObject WScript.Shell
-    $shortcut = $shell.CreateShortcut((Join-Path $startup 'Codex Session Handoff.lnk'))
-    $shortcut.TargetPath = $installedBinary
-    $shortcut.WorkingDirectory = Join-Path $install 'overlay'
-    $bridge = Join-Path $install 'overlay\bridge.py'
-    $shortcut.Arguments = '--python "' + $python + '" --bridge "' + $bridge + '"'
-    $shortcut.Description = 'Start the Codex Session Handoff overlay at Windows sign-in'
-    $shortcut.Save()
-    Write-Host 'The overlay will start automatically when you sign in to Windows.'
-} catch {
-    Write-Warning ("Could not enable Windows sign-in startup: " + $_.Exception.Message)
+if (-not $NoShortcuts) {
+    try {
+        if (-not $startup) { throw 'Windows Startup folder is unavailable.' }
+        New-Item -ItemType Directory -Path $startup -Force | Out-Null
+        $shell = New-Object -ComObject WScript.Shell
+        $shortcut = $shell.CreateShortcut((Join-Path $startup 'Codex Session Handoff.lnk'))
+        $shortcut.TargetPath = $installedBinary
+        $shortcut.WorkingDirectory = Join-Path $install 'overlay'
+        $bridge = Join-Path $install 'overlay\bridge.py'
+        $shortcut.Arguments = '--python "' + $python + '" --bridge "' + $bridge + '"'
+        $shortcut.Description = 'Start the Codex Session Handoff overlay at Windows sign-in'
+        $shortcut.Save()
+        Write-Host 'The overlay will start automatically when you sign in to Windows.'
+    } catch {
+        Write-Warning ("Could not enable Windows sign-in startup: " + $_.Exception.Message)
+    }
 }
 Write-Host "Installed in $install"

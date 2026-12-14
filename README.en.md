@@ -4,7 +4,7 @@
 
 **Hand off a task from the overlay next to the Codex composer and continue in a new chat in the same project.** The overlay and the **会话交接** panel show the current step, elapsed time, and what the handoff is waiting for.
 
-[Download for Windows x64 · v1.5.3](https://github.com/xiaolx1/Codex-session-handoff/releases/download/v1.5.3/Codex-session-handoff-v1.5.3-windows-x64.zip) · [Release notes](https://github.com/xiaolx1/Codex-session-handoff/releases/tag/v1.5.3)
+[Download for Windows x64 · v1.5.4](https://github.com/xiaolx1/Codex-session-handoff/releases/download/v1.5.4/Codex-session-handoff-v1.5.4-windows-x64.zip) · [Release notes](https://github.com/xiaolx1/Codex-session-handoff/releases/tag/v1.5.4)
 
 | Home overlay | Confirm a handoff |
 | --- | --- |
@@ -22,14 +22,22 @@ Send this prompt to Codex, approve the installation when prompted, then restart 
 
 **Option 2 · Run the one-click installer**
 
-[Download the Windows x64 ZIP](https://github.com/xiaolx1/Codex-session-handoff/releases/download/v1.5.3/Codex-session-handoff-v1.5.3-windows-x64.zip), extract the entire archive, double-click `Install.cmd`, then restart Codex Desktop.
+[Download the Windows x64 ZIP](https://github.com/xiaolx1/Codex-session-handoff/releases/download/v1.5.4/Codex-session-handoff-v1.5.4-windows-x64.zip), extract the entire archive, double-click `Install.cmd`, then restart Codex Desktop.
 
 By default, the overlay starts when you sign in to Windows. Right-click the capsule and select **开机自启** to toggle this setting. To launch it manually, open **Codex Session Handoff** from the Start menu.
+
+## Subagents for the current chat
+
+Hover over the capsule to find the **子代理** switch. It applies only to the current chat. When on, your current main model plans and reviews, while Sol 6.1 at medium effort executes. When off, the current model works independently. Switching chats loads that chat's setting. An unset chat keeps its explicit delegation choice, or defaults to off. A new chat opened separately has its own setting.
+
+On first use or after an update, review the plugin's `UserPromptSubmit` hook under **Settings → Hooks** in Codex if approval is needed. The rule reaches the model on your next message submission. It does not force a change of your current main model. Your instructions for the current task take priority. If the requested model or effort is unavailable, the assistant should tell you. The switch stays disabled when the current chat cannot be identified uniquely. You can also say “开启子代理” (enable subagents) or “关闭子代理” (disable subagents) in the chat.
+
+The **由 Sol 执行** choice on the handoff confirmation page applies to the destination chat. Changing it affects only that handoff, leaving the source and other chats unchanged. Settings and their origins stay on your computer, per chat. The hook does not save prompt text, access the network, or send messages on its own.
 
 ## Your first handoff
 
 1. **Check context usage.** The capsule shows the percentage of context used and the number of compactions. Hover to see remaining context, the first reading after compaction, recent cache hit rate, and average uncached input. To flag a chat for later, right-click and select **标记待交接**. Select **取消待交接** to remove the reminder.
-2. **Check the source and delegation.** Click **交接** and review the source chat and proposed title, such as “Report export V1”. If the overlay cannot read the active chat title or finds a duplicate, select the source by project folder and chat ID. Choose a regular handoff, a phase wrap-up, or an early stop to record failed attempts. The **由 Sol 执行** switch inherits the active delegation setting and can be changed manually. When enabled, the handoff records a rule for Astra to plan and review and for Sol 6.1 at medium effort to execute. The new chat uses this rule when requesting execution. Creation stops with a message if the required model is unavailable. Review the preview, then click **创建并交接** to create the chat.
+2. **Check the source and delegation.** Click **交接** and review the source chat and proposed title, such as “Report export V1”. If the overlay cannot read the active chat title or finds a duplicate, select the source by project folder and chat ID. Choose a regular handoff, a phase wrap-up, or an early stop to record failed attempts. The **由 Sol 执行** switch inherits the source chat's active setting. Changing it affects only this handoff. When enabled, the handoff records a rule for Astra to plan and review and for Sol 6.1 at medium effort to execute. The new chat uses this rule when requesting execution. Creation stops with a message if the required model is unavailable. Review the preview, then click **创建并交接** to create the chat.
 3. **Follow progress.** The four steps are Prepare, Create, Acknowledge, and Wrap up (**整理 → 创建 → 接手 → 收尾**). The panel shows total elapsed time and time on the current step as they count up. After 30 seconds on one step, it displays **等待较久** to flag the longer wait. If progress is temporarily unavailable, use **刷新状态** at the top right of the panel. When **继续交接** appears, use it to resume the handoff in the same destination chat.
 4. **Open the new chat.** The new chat confirms the goal, constraints, and next step, then waits for your instructions. To revisit the handoff, right-click the capsule and choose **查看上次交接**. Use **打开新会话** when the link is available.
 

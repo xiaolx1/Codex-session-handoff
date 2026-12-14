@@ -29,11 +29,11 @@ def delegation_metadata(text):
     except ValueError:
         return None
     return value if (isinstance(value, dict) and type(value.get('delegation')) is bool
-                     and value.get('delegation_source') in ('chat', 'inherited', 'default', 'manual')) else None
+                     and value.get('delegation_source') in ('chat', 'inherited', 'default', 'manual', 'global', 'session')) else None
 
 
 def with_delegation(text, enabled, source):
-    if type(enabled) is not bool or source not in ('chat', 'inherited', 'default', 'manual'):
+    if type(enabled) is not bool or source not in ('chat', 'inherited', 'default', 'manual', 'global', 'session'):
         raise ValueError('分工状态无效')
     metadata = json.dumps(dict(delegation=enabled, delegation_source=source), separators=(',', ':'))
     text = DELEGATION_METADATA.sub('', text)

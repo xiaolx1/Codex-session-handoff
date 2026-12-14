@@ -3,6 +3,8 @@ import hashlib
 import json
 import re
 import threading
+from datetime import datetime
+import delegation_preferences as preferences
 from pathlib import Path
 
 ASTRA = 'gpt-6.3-astra'
@@ -11,7 +13,7 @@ _CACHE = {}
 _LOCK = threading.Lock()
 
 
-def explicit_intent(text):
+def explicit_intent(text, include_once=False):
     """Return the last unconditional standing owner instruction, or None."""
     if not isinstance(text, str) or text.startswith(('请依据以下接手摘要确认当前任务。', '请先读取本地 `handoff.md`', '原会话在交接后有补充。')):
         return None
@@ -33,24 +35,35 @@ def explicit_intent(text):
             continue
         if re.search(r'(?:之前|历史|原来|以下|这段).{0,12}(?:提示词|原话|引文|引用)|(?:提示词|示例|原话|引文)[：:]\s*$', line):
             quoted = True
+        if re.fullmatch(r'\s*(?:举例|示例|例如|引用|原话)[^。；!?？！]*[：:]\s*', line) or re.fullmatch(r'\s*讨论[^。；!?？！]*(?:功能|按钮|示例)[：:]?\s*', line):
+            quoted = True
         if quoted or line.startswith(('    ', '\t')) or line.lstrip().startswith(('>', '# AGENTS', '附件', '示例', '例如', '历史', '原话', '引用', '提示词')):
             continue
-        for clause in re.split(r'[。；;！!\n]', line):
+        for clause in re.findall(r'[^。；;！!？?\n]+[？?]?', line):
             clause = clause.strip()
-            if not clause or re.search(r'[?？]|是否|能否|可否|要不要|如何|怎么|什么|能不能|可不可以|可以不可以|吗\s*$|如果|假如|若是|当.+时|一旦|仅本次|只在本次|这一次|这次|这轮|本轮|一次性|本次.{0,6}(?:使用|派|让)|功能|按钮|支持|描述|示例|举例|提示词|AGENTS', clause, re.I):
+            once = re.search(r'仅本次|只在本次|这一次|这次|这轮|本轮|一次性|本次', clause)
+            if once and not include_once:
+                continue
+            if not clause or re.search(r'[?？]|是否|能否|可否|要不要|如何|怎么|什么|能不能|可不可以|可以不可以|吗\s*$|如果|假如|若是|当.+时|一旦|功能|按钮|开关|支持|描述|示例|举例|提示词|AGENTS|命令|echo\s|print\s*\(', clause, re.I):
                 continue
             matches = []
-            off = r'(?:关闭|停用|暂停|停止|禁用|取消|不要再|不要|不再)(?:使用|新建或复用|新建|复用)?\s*(?:分工|子智能体(?:派发|分工|协作)?|多智能体(?:派发|分工|协作)?|派发子智能体)|(?:之后|后续|以后|接下来)?\s*(?:由)?当前模型(?:独立处理|独立完成|独立执行)|不(?:新建或复用|新建|复用)子智能体|只用当前模型|先别开(?:启)?(?:分工|子智能体)'
-            on = r'(?:开启|启用|恢复|重新开启|打开)(?:使用)?\s*(?:分工|子智能体(?:派发|分工|协作)?|多智能体(?:派发|分工|协作)?|派发子智能体)'
+            off = r'不用\s*(?:分工|子代理|子智能体)|(?:关闭|停用|暂停|停止|禁用|取消|不要再|不要|不再)(?:使用|用|新建或复用|新建|复用)?\s*(?:分工|(?:子智能体|子代理)(?:派发|分工|协作)?|多智能体(?:派发|分工|协作)?|派发(?:子智能体|子代理))|(?:之后|后续|以后|接下来)?\s*(?:由)?当前模型(?:独立处理|独立完成|独立执行)|不(?:新建或复用|新建|复用)(?:子智能体|子代理)|只用当前模型|先别开(?:启)?(?:分工|(?:子智能体|子代理))'
+            on = r'(?:开启|启用|恢复|重新开启|打开)(?:使用)?\s*(?:分工|(?:子智能体|子代理)(?:派发|分工|协作)?|多智能体(?:派发|分工|协作)?|派发(?:子智能体|子代理))'
+            if include_once:
+                off = r'(?:不要|别|不必|禁止|不准)(?:开启|启用|打开)\s*(?:分工|子代理|子智能体)|' + off
             for match in re.finditer(off, clause, re.I):
-                if not re.search(r'(?:不要|别|不必|不|没有|未)$', clause[:match.start()]):
+                if re.match(r'\s*(?:的|后|之后|以后|时|是否|出现|导致)', clause[match.end():]):
+                    continue
+                if not re.search(r'(?:不要|别|不必|禁止|不准|不|没有|未)$', clause[:match.start()]):
                     matches.append((match.start(), False))
             for match in re.finditer(on, clause, re.I):
-                if not re.search(r'直到.{0,12}$|等我.{0,12}$|除非.{0,12}$|(?:不要|别|无需|不必|不能|不|没有|未)$', clause[:match.start()]):
+                if re.match(r'\s*(?:的|后|之后|以后|时|是否|出现|导致)', clause[match.end():]):
+                    continue
+                if not re.search(r'直到.{0,12}$|等我.{0,12}$|除非.{0,12}$|(?:不要|别|无需|不必|不能|禁止|不准|不|没有|未)$', clause[:match.start()]):
                     matches.append((match.start(), True))
             compact = re.sub(r'\s+', '', clause).lower()
             planner = re.search(r'astra.{0,35}(?:规划|方案)', compact)
-            executor = re.search(r'(?:sol|so|gpt-?6\.1-?sol|so6\.1)(?:6\.1)?(?:中档|medium).{0,25}(?:子智能体)?(?:执行|实施)|(?:执行|实施).{0,25}(?:sol|so)(?:6\.1)?(?:中档|medium)', compact)
+            executor = re.search(r'(?:sol|so|gpt-?6\.1-?sol|so6\.1)(?:6\.1)?(?:中档|medium).{0,25}(?:(?:子智能体|子代理))?(?:执行|实施)|(?:执行|实施).{0,25}(?:sol|so)(?:6\.1)?(?:中档|medium)', compact)
             if planner and executor and re.search(r'review|复核|审核|派活', compact) and not re.search(r'不让|不要让|不由|不是|不要派|不交给', compact):
                 matches.append((max(planner.start(), executor.start()), True))
             if matches:
@@ -113,9 +126,11 @@ def rollout_intent(path):
                     inherited = opening_state(text)
                     if kind and inherited is not None:
                         state['inherited'] = inherited
+                        state['inherited_revision'] = _revision(record)
                     intent = explicit_intent(text)
                     if kind and intent is not None:
                         state['intent'] = intent
+                        state['intent_revision'] = _revision(record)
                 state['boundary'] = _boundary(stream, state['offset'])
         except OSError:
             return None
@@ -124,6 +139,17 @@ def rollout_intent(path):
             _CACHE.pop(next(iter(_CACHE)))
         _CACHE[key] = state
         return state['intent']
+
+
+def _revision(record):
+    try:
+        stamp = record.get('timestamp')
+        if not isinstance(stamp, str):
+            return 0
+        return int(datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp() * 1_000_000_000)
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
 
 
 def _boundary(stream, offset):
@@ -151,17 +177,29 @@ def opening_state(text):
     return matches[0].startswith('开启') if len(matches) == 1 else None
 
 
-def resolve(path, inherited=None, manual=None):
+def resolve(path, inherited=None, manual=None, session_id=None):
     if manual is not None:
         if type(manual) is not bool:
             raise ValueError('delegation 必须是 boolean')
         return dict(delegation=manual, delegation_source='manual')
+    try:
+        override = preferences.session_state(session_id)
+    except ValueError as exc:
+        return dict(delegation=False, delegation_source='default', delegation_error=str(exc))
     intent = rollout_intent(path)
-    if intent is not None:
-        return dict(delegation=intent, delegation_source='chat')
     with _LOCK:
         state = _CACHE.get(str(Path(path).resolve()), {})
         inherited = state.get('inherited', inherited)
+    if override:
+        candidates = [(override['revision'], override['delegation'], override['delegation_source'])]
+        if intent is not None and state.get('intent_revision', 0) > override['revision']:
+            candidates.append((state['intent_revision'], intent, 'chat'))
+        if type(inherited) is bool and state.get('inherited_revision', 0) > override['revision']:
+            candidates.append((state['inherited_revision'], inherited, 'inherited'))
+        _, enabled, source = max(candidates, key=lambda item: item[0])
+        return dict(delegation=enabled, delegation_source=source)
+    if intent is not None:
+        return dict(delegation=intent, delegation_source='chat')
     if type(inherited) is bool:
         return dict(delegation=inherited, delegation_source='inherited')
     return dict(delegation=False, delegation_source='default')

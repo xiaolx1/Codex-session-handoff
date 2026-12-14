@@ -618,7 +618,7 @@ function paintDelegation() {
     const enabled = $('delegation').checked;
     $('delegationHint').textContent = enabled ? '新会话使用 Astra 规划与复核，Sol 6.1 中档执行。' : '关闭后由新会话的当前模型独立完成。';
     const origin = delegationEdited ? 'manual' : latest.delegation_source || 'default';
-    $('delegationSource').textContent = '设置来源：' + ({chat:'聊天',inherited:'沿用原会话',manual:'手动',default:'默认关闭'}[origin] || '默认关闭');
+    $('delegationSource').textContent = '设置来源：' + ({session:'当前会话',global:'历史记录',chat:'聊天',inherited:'沿用原会话',manual:'手动',default:'默认关闭'}[origin] || '默认关闭');
     if (enabled) {
         if (!$('model').querySelector('option[value="gpt-6.3-astra"]')) $('model').add(new Option('Astra', 'gpt-6.3-astra'));
         $('model').value = 'gpt-6.3-astra';
@@ -852,7 +852,7 @@ controls();
 (async () => {
     try {
         const data = await rpc('ui/initialize', {protocolVersion:'2026-01-26',
-            appInfo:{name:'codex-handoff',version:'1.5.3'},appCapabilities:{}});
+            appInfo:{name:'codex-handoff',version:'1.5.4'},appCapabilities:{}});
         theme(data.hostContext);
         send({method:'ui/notifications/initialized',params:{}});
         hostReady = true;
