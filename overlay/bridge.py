@@ -80,10 +80,14 @@ def status(host, title='', session_id=None, *, defer=None, source_token=None, ch
                 cwd=cwd, next_title=data['next_title'], resolution=resolution, health=health,
                 can_execute=bool(data.get('source_confirmed')), delivery=data.get('delivery'),
                 source_confirmed=data.get('source_confirmed', False), source_token=current.get('source_token'),
-                project_id=current.get('project_id'))
+                project_id=current.get('project_id'),
+                **{key: data[key] for key in ('delegation', 'delegation_source') if key in data})
 
 
 def dispatch(args):
+    if args.command == 'usage':
+        usage = server('codex').get_usage(args.id)
+        return dict(ok=False, message=usage['error']) if usage.get('error') else dict(ok=True, usage=usage)
     if args.command in ('status', 'defer', 'undefer'):
         pending = None if args.command == 'status' else args.command == 'defer'
         return status(args.host, getattr(args, 'title', None) or '', args.id, defer=pending,
@@ -99,6 +103,12 @@ def dispatch(args):
     options = {'thread_id': args.id,
                'max_turns': args.max_turns, 'custom_note': args.custom_note,
                'excluded_attempts': args.excluded_attempts}
+    if getattr(args, 'delegation', None) is not None:
+        if args.host != 'codex':
+            raise ValueError('delegation 仅适用于 Codex')
+        if args.command == 'execute' and args.retry_only:
+            raise ValueError('继续交接仅使用原回执，不能修改 delegation')
+        options['delegation'] = args.delegation == 'on'
     if args.trigger_type:
         options['trigger_type'] = args.trigger_type
     if args.target_title:
@@ -124,7 +134,7 @@ def dispatch(args):
             message = '新会话已收到交接文档' if confirmed else '正在等待新会话接收交接文档'
         if data.get('archive_message'):
             message += '。' + data['archive_message']
-        progress = {key: data[key] for key in ('stage', 'status', 'started_at', 'project_confirmed')
+        progress = {key: data[key] for key in ('stage', 'status', 'started_at', 'project_confirmed', 'delegation', 'delegation_source')
                     if key in data}
         return dict(ok=ok, mode='created' if data.get('url') else 'error',
                     id=data.get('threadId'), title=data.get('title'),
@@ -135,17 +145,18 @@ def dispatch(args):
                     message=data.get('error') or data.get('warning') or data.get('message') or message, **progress)
     if not ok:
         return dict(ok=False, message=data.get('error') or '无法生成交接文档')
+    extra = {key: data[key] for key in ('delegation', 'delegation_source') if key in data}
     return dict(ok=True, mode='preview',
                 title=args.target_title or data.get('title') or data['next_title'], handoff_markdown=data['handoff_markdown'],
                 handoff_path=data.get('handoff_path'), handoff_prompt=data.get('handoff_prompt'), redacted_count=data['redacted_count'],
-                message='已生成预览')
+                message='已生成预览', **extra)
 
 
 def parser():
     root = argparse.ArgumentParser()
     subcommands = root.add_subparsers(dest='command', required=True)
     subcommands.add_parser('serve-status')
-    for command in ('status', 'defer', 'undefer', 'preview', 'execute', 'progress', 'sweep-archives'):
+    for command in ('usage', 'status', 'defer', 'undefer', 'preview', 'execute', 'progress', 'sweep-archives'):
         sub = subcommands.add_parser(command)
         sub.add_argument('--host', required=True, choices=('codex',))
         if command == 'sweep-archives':
@@ -158,12 +169,13 @@ def parser():
             sub.add_argument('--host-title')
         if command in ('status', 'defer', 'undefer', 'preview', 'execute'):
             sub.add_argument('--chat-header', action='store_true')
-        if command in ('status', 'defer', 'undefer', 'progress'):
+        if command in ('usage', 'status', 'defer', 'undefer', 'progress'):
             continue
         if command == 'execute':
             sub.add_argument('--retry-only', action='store_true')
             sub.add_argument('--progress-events', action='store_true')
         sub.add_argument('--target-title')
+        sub.add_argument('--delegation', choices=('on', 'off'))
         sub.add_argument('--trigger-type', choices=TRIGGERS)
         sub.add_argument('--max-turns', type=int, choices=range(6, 11), default=8)
         sub.add_argument('--custom-note', default='')

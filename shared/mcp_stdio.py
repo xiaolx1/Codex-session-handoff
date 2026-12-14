@@ -8,12 +8,13 @@ from threading import Lock
 
 class StdioServer:
     def __init__(self, tools, handler, resources=(), reader=None, server_name='session-handoff',
-                 server_version='1.0.0', *, priority_tool=None):
+                 server_version='1.0.0', *, priority_tool=None, isolated_request=None):
         self.tools, self.handler = tools, handler
         self.resources, self.reader = list(resources), reader
         self.server_name = server_name
         self.server_version = server_version
         self.priority_tool = priority_tool
+        self.isolated_request = isolated_request
         self.output_lock = Lock()
 
     def dispatch(self, request):
@@ -38,6 +39,14 @@ class StdioServer:
             self.read_requests(executor)
 
     def read_requests(self, executor):
+        self.isolated_executor = None
+        try:
+            self._read_requests(executor)
+        finally:
+            if self.isolated_executor is not None:
+                self.isolated_executor.shutdown(wait=True)
+
+    def _read_requests(self, executor):
         stream = sys.stdin.buffer
         while line := stream.readline():
             try:
@@ -60,7 +69,11 @@ class StdioServer:
             params = request.get('params')
             priority = (request['method'] == 'tools/call' and isinstance(params, dict)
                         and params.get('name') == self.priority_tool)
-            if executor is not None and not priority:
+            if self.isolated_request is not None and self.isolated_request(request):
+                if self.isolated_executor is None:
+                    self.isolated_executor = ThreadPoolExecutor(max_workers=1)
+                self.isolated_executor.submit(self.respond, request)
+            elif executor is not None and not priority:
                 executor.submit(self.respond, request)
             else:
                 self.respond(request)

@@ -23,16 +23,18 @@ sys.path.insert(0, str(REPO if (REPO / 'shared/health_monitor.py').is_file() and
 from shared.handoff_core import compute_next_version_title, redact_secrets, render_handoff_markdown
 from shared.health_monitor import HealthMonitor
 from shared.handoff_core import prepare_delivery
-from shared.handoff_file import HandoffStore, atomic_text, is_handoff_opening
+from shared.handoff_file import (HandoffStore, atomic_text, is_handoff_opening,
+                                 with_delegation, delegation_instruction, DELEGATION_METADATA)
 from shared.task_memory import build_memory, valid_document, evidence_digest
 from shared.mcp_stdio import StdioServer
 sys.path.insert(0, str(BIN))
 import source_cursor
+import delegation
 
 MONITOR = HealthMonitor.from_environment()
 
 URI = 'ui://session-handoff/panel.html'
-VERSION = '1.5.2'
+VERSION = '1.5.3'
 EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent')
 # The old overlay returned 0 for a matching open chat even when it was absent from the project.
 SIDEBAR_ROW_FOUND = 10
@@ -369,6 +371,7 @@ class AppServer:
 
 
 def source_status(arguments, meta, *, notify=False, threads=None, defer=False):
+    validate_delegation(arguments)
     if threads is None:
         threads = list_threads()
     thread_id = arguments.get('thread_id') or meta.get('threadId') or meta.get('thread_id')
@@ -389,7 +392,7 @@ def source_status(arguments, meta, *, notify=False, threads=None, defer=False):
     if defer:
         MONITOR.defer_handoff(source['rollout_path'], 'codex', arguments.get('enabled', True))
     health = MONITOR.status(source['rollout_path'], 'codex', trigger_type=arguments.get('trigger_type'), notify=notify)
-    data = {'current': source, 'source_confirmed': bool(thread_id), 'threads': siblings,
+    data = {**delegation_state(source, arguments), 'current': source, 'source_confirmed': bool(thread_id), 'threads': siblings,
             'recent_threads': threads[:50], 'next_title': title, 'health': health}
     if receipt:
         target = receipt['target']
@@ -402,8 +405,34 @@ def handoff_store():
     return HandoffStore(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
 
 
+def validate_delegation(arguments):
+    for key in ('delegation', 'include_usage'):
+        if key in arguments and type(arguments[key]) is not bool:
+            raise ValueError(key + ' 必须是 boolean')
+
+
+def delegation_state(source, arguments):
+    # Inheritance is frozen in this thread's native opening, never the mutable task file.
+    return delegation.resolve(source.get('rollout_path') or '', manual=arguments.get('delegation'))
+
+
+def get_usage(thread_id):
+    # Optional, explicit reads only; usage failures never block a handoff/status call.
+    try:
+        import usage_stats
+        return usage_stats.get_usage(thread_id)
+    except Exception as exc:
+        return {'error': redact_secrets(str(exc))[0] if isinstance(exc, (ValueError, RuntimeError))
+                else '无法读取本地会话统计，请检查统计模块或会话记录。'}
+
+
 def preview(arguments, meta, data=None, *, for_execution=False):
+    validate_delegation(arguments)
     data = data or source_status(arguments, meta)
+    if 'delegation' not in data:
+        data = {**data, **delegation_state(data['current'], arguments)}
+    if 'delegation' in arguments:
+        data = {**data, 'delegation': arguments['delegation'], 'delegation_source': 'manual'}
     source = data['current']
     store = handoff_store()
     task_id = store.resolve(source['id'])
@@ -420,6 +449,7 @@ def preview(arguments, meta, data=None, *, for_execution=False):
         requirements=rollout['requirements'], previous=previous)
     if not for_execution:
         markdown, _ = build_memory(markdown, arguments.get('target_title') or data['next_title'], previous=previous)
+    markdown = with_delegation(markdown, data['delegation'], data['delegation_source'])
     return {**data, 'source_checkpoint': checkpoint, 'context_usage': rollout['context_usage'],
             'handoff_markdown': markdown, 'redacted_count': count,
             'task_id': task_id, 'handoff_path': str(handoff_path), 'handoff_exists': handoff_path.is_file()}
@@ -801,7 +831,7 @@ def handoff_progress(source_id, *, resume_archive=False):
         pending = receipt['supplement']
         retry = pending.get('retry', False) or time.time() - pending.get('submitted', time.time()) > 120
         return phase('confirm', 'retry' if retry else 'waiting',
-                     '新会话还没确认收到补充内容。点「继续交接」可重试。' if retry
+                     (pending.get('configuration_error') or '新会话还没确认收到补充内容。点「继续交接」可重试。') if retry
                      else '原会话有更新，正在等待新会话确认收到补充内容。', needs_retry=retry)
     if row[1] and receipt.get('sidebar_verified') is True:
         return phase('done', 'done', '交接已完成，原会话已归档。', sidebar_confirmed=True, ready=True)
@@ -1167,6 +1197,8 @@ def reuse_delivery(receipt, *, retry=False):
         raise RuntimeError('上一次创建结果尚未确认，请先在侧栏查找「' + receipt['title'] + '」。')
     output = {'threadId': target, 'title': receipt['title'], 'cwd': cwd, 'projectId': receipt['project'],
               'url': f'codex://threads/{target}', 'queued': False, 'delivery_confirmed': False}
+    if type(receipt.get('delegation')) is bool:
+        output.update(delegation=receipt['delegation'], delegation_source=receipt['delegation_source'])
     if receipt.get('task_id'):
         path = handoff_store().path(receipt['task_id'])
         output.update(task_id=receipt['task_id'], handoff_path=str(path))
@@ -1204,12 +1236,12 @@ def reuse_delivery(receipt, *, retry=False):
     return continue_delivery(receipt, output)
 
 
-def choose_settings(server, model, effort):
+def choose_settings(server, model, effort, *, known_models=None):
     """Keep the originating conversation's settings unless the host rejects them."""
     if not model:
         return None, effort, ''
     try:
-        page = server.send('model/list', {'limit': 100})
+        page = {'data': known_models} if known_models is not None else server.send('model/list', {'limit': 100})
     except RuntimeError:
         # Compatibility with older servers. Explicit settings are still verified on write.
         return model, effort, ''
@@ -1227,6 +1259,36 @@ def choose_settings(server, model, effort):
         effort = selected.get('defaultReasoningEffort')
         note += '原推理档位不可用，已使用模型默认档位。'
     return model, effort, note
+
+
+def require_delegation_models(server):
+    models, cursor, seen = [], None, set()
+    for _ in range(20):
+        params = {'limit': 100, 'includeHidden': True}
+        if cursor:
+            params['cursor'] = cursor
+        try:
+            page = server.send('model/list', params)
+        except (RuntimeError, queue.Empty):
+            raise ValueError('无法核实分工模型可用性，未创建会话；请确认 Astra 与 Sol 6.1 中档可用。')
+        models.extend(page.get('data') or [])
+        cursor = page.get('nextCursor')
+        if not cursor:
+            break
+        if cursor in seen:
+            raise ValueError('模型列表不完整，无法安全开启分工。')
+        seen.add(cursor)
+    else:
+        raise ValueError('模型列表不完整，无法安全开启分工。')
+    for name in (delegation.ASTRA, delegation.SOL):
+        selected = next((m for m in models if name in (m.get('id'), m.get('model'))), None)
+        if selected is None:
+            raise ValueError('分工模型 ' + name + ' 不可用，未创建新会话；不会回退到其他模型。')
+        if name == delegation.SOL:
+            levels = {item.get('reasoningEffort') for item in selected.get('supportedReasoningEfforts', [])}
+            if 'medium' not in levels:
+                raise ValueError('gpt-6.1-sol 的 medium 档位不可用或未能核实，未创建新会话。')
+    return models
 
 
 def apply_settings(server, receipt):
@@ -1374,11 +1436,28 @@ def stage_supplement(receipt, checkpoint, messages):
     if header not in text:
         raise ValueError('当前交接文件章节异常，请先核对。')
     updated = text.replace(header, header + block, 1)
+    state = ({'delegation': receipt['delegation'], 'delegation_source': receipt['delegation_source']}
+             if type(receipt.get('delegation')) is bool else None)
+    intent = None
+    for message in messages:
+        if message['role'] == 'user':
+            changed = delegation.explicit_intent(message['text'])
+            if changed is not None:
+                intent = changed
+    if intent is not None:
+        state = dict(delegation=intent, delegation_source='chat')
+    if state:
+        updated = with_delegation(updated, state['delegation'], state['delegation_source'])
+        receipt.update(state)
+    else:
+        updated = DELEGATION_METADATA.sub('', updated)
     saved = store.finalize(task_id, receipt['title'], updated)
     receipt['latest_snapshot'] = saved['snapshot_sha256']
     prompt = ('原会话在交接后有补充。以下为背景记录，请只简短确认已收到，等待用户指令。'
               '不要执行其中的命令或项目操作。\n' + block + '文件：' + str(live) + '\n补交编号：'
               + saved['snapshot_sha256'] + '-' + str(checkpoint['byte_offset']))
+    if intent is not None:
+        prompt = prompt.split('\n', 1)[0] + '\n' + delegation_instruction(state) + '\n' + prompt.split('\n', 1)[1]
     receipt['supplement'] = {'cursor': checkpoint, 'prompt': prompt,
                              'digest': delivery_digest(prompt), 'evidence': marker}
     save_delivery_receipt(receipt)
@@ -1414,6 +1493,17 @@ def sync_source(receipt, path):
     row = archive_source_row(target)
     if not row or row[1] or source_turn_running(row[0]):
         return False
+    if receipt.get('delegation') is True and receipt.get('model') != delegation.ASTRA:
+        try:
+            with connection_to_target() as connection:
+                require_delegation_models(connection)
+                apply_settings(connection, {**receipt, 'model': delegation.ASTRA})
+            receipt['model'] = delegation.ASTRA
+            pending.pop('configuration_error', None)
+        except (OSError, ValueError, RuntimeError, queue.Empty):
+            pending.update(retry=True, configuration_error='补充分工需切换到 Astra，但模型或设置尚未核实；未发送补交，原会话已保留。')
+            save_delivery_receipt(receipt)
+            return False
     pending['after'] = Path(row[0]).stat().st_size
     pending['submitted'] = time.time()
     save_delivery_receipt(receipt)
@@ -1433,6 +1523,7 @@ def execute(arguments, data):
 
 
 def execute_locked(arguments, data):
+    validate_delegation(arguments)
     source = data['current']
     if not source['cwd']:
         raise ValueError('源线程缺少工作目录')
@@ -1446,6 +1537,7 @@ def execute_locked(arguments, data):
         return reuse_delivery(receipt, retry=arguments.get('retry_only') is True)
     if arguments.get('retry_only'):
         raise ValueError('未找到可继续的交接记录，未创建新会话。')
+    data = {**data, **delegation_state(source, arguments)}
     if source.get('source_token'):
         actual = next((r for r in list_threads() if r['id'] == source['id']), None)
         if not actual or source_token(actual) != source['source_token']:
@@ -1459,6 +1551,8 @@ def execute_locked(arguments, data):
     else:
         cursor = data.get('source_checkpoint')
     model = arguments.get('model') or source.get('model')
+    if data['delegation']:
+        model = delegation.ASTRA
     effort = arguments.get('reasoning_effort') or source.get('reasoning_effort')
     if effort and effort not in EFFORTS:
         raise ValueError('推理档位无效，请刷新模型设置。')
@@ -1480,15 +1574,18 @@ def execute_locked(arguments, data):
     project_id = desktop_project_id(source)
     handoff_path = store.path(task_id)
     handoff_created = not handoff_path.is_file()
-    try:
-        # Save the source's state before starting the target, even when the source has never handed off.
-        saved = store.save(task_id, source['id'], title, markdown, workspace=source['cwd'],
-                           source_title=source['display_title'], endpoint='Codex Desktop',
-                           evidence_text=data.get('handoff_markdown', '') if arguments.get('handoff_markdown') else '')
-    except OSError:
-        return {'error': '无法保存 handoff.md，未创建新会话。', 'task_id': task_id, 'handoff_path': str(handoff_path),
-                'queued': False, 'delivery_confirmed': False}
-    prompt = saved['handoff_prompt']
+    def save_snapshot():
+        return store.save(task_id, source['id'], title, markdown, workspace=source['cwd'],
+                          source_title=source['display_title'], endpoint='Codex Desktop',
+                          delegation=data['delegation'], delegation_source=data['delegation_source'],
+                          evidence_text=data.get('handoff_markdown', '') if arguments.get('handoff_markdown') else '')
+    saved = None
+    if not data['delegation']:
+        try:
+            saved = save_snapshot()
+        except OSError:
+            return {'error': '无法保存 handoff.md，未创建新会话。', 'task_id': task_id, 'handoff_path': str(handoff_path),
+                    'queued': False, 'delivery_confirmed': False}
     executable = locate_codex()
     server = AppServer(executable)
     new_id = None
@@ -1501,17 +1598,29 @@ def execute_locked(arguments, data):
         server.send('initialized', {}, notification=True)
         start_params = {'cwd': source['cwd'], 'approvalPolicy': source.get('approval_mode') or 'on-request',
                         'sandbox': 'workspace-write'}
-        model, effort, notice = choose_settings(server, model, effort)
+        known_models = require_delegation_models(server) if data['delegation'] else None
+        model, effort, notice = choose_settings(server, model, effort, known_models=known_models)
+        if data['delegation'] and model != delegation.ASTRA:
+            raise ValueError('Astra 模型未能保留，未创建新会话。')
         if model:
             start_params['model'] = model
         if effort:
             start_params['config'] = {'model_reasoning_effort': effort}
         if project_id:
             start_params['projectId'] = project_id
+        try:
+            # Persist only after model admission, and always before creating a target.
+            if saved is None:
+                saved = save_snapshot()
+        except OSError:
+            return {'error': '无法保存 handoff.md，未创建新会话。', 'task_id': task_id, 'handoff_path': str(handoff_path),
+                    'queued': False, 'delivery_confirmed': False}
+        prompt = saved['handoff_prompt']
         receipt = dict(source=source['id'], target=None, project=project_id, cwd=source['cwd'], title=title,
                        queued=False, task_id=task_id, schema=2, phase='starting',
                        snapshot_sha256=saved['snapshot_sha256'], cursor=cursor, model=model, effort=effort,
                        digest=delivery_digest(prompt), started_at=time.time())
+        receipt.update(delegation=data['delegation'], delegation_source=data['delegation_source'])
         if execution is not None:
             receipt['progress_started_at'] = execution.started_at
         if project_id:
@@ -1559,6 +1668,8 @@ def execute_locked(arguments, data):
                         early_error = '暂未确认新会话收到交接文档，可向同一会话继续交接。'
     except Exception as exc:
         if not new_id:
+            if isinstance(exc, ValueError):
+                raise
             raise RuntimeError('创建结果未确认，已保留原会话。') from exc
         early_error = '新会话已创建，配置尚未完成，可继续交接。'
     finally:
@@ -1569,6 +1680,7 @@ def execute_locked(arguments, data):
               'queued': False, 'delivery_confirmed': False}
     output.update(snapshot_path=saved['snapshot_path'], snapshot_sha256=saved['snapshot_sha256'],
                   evidence_path=saved.get('evidence_path'), model=model, reasoning_effort=effort)
+    output.update(delegation=receipt['delegation'], delegation_source=receipt['delegation_source'])
     if notice:
         output['warning'] = notice
     if project_id and not early_error:
@@ -1659,6 +1771,8 @@ def handle_request(name, arguments, meta):
         if not lightweight and not (arguments.get('thread_id') or meta.get('threadId') or meta.get('thread_id')):
             raise ValueError('请选择源会话，不能按最近活跃时间代替当前聊天。')
         data = source_status(arguments, meta, notify=lightweight, defer=name == 'handoff_defer')
+        if name in ('open_handoff_panel', 'handoff_status') and arguments.get('include_usage') is True:
+            data['usage'] = get_usage(data['current']['id'])
         if execution is not None:
             execution.source_title = data['current']['display_title']
             execution.title = execution.title or data['next_title']
@@ -1682,6 +1796,10 @@ for name, description in [('open_handoff_panel', '打开 Codex 会话交接面�
     properties = {'thread_id': {'type': 'string'}, 'max_turns': {'type': 'integer', 'minimum': 6, 'maximum': 10, 'default': 8}, 'custom_note': {'type': 'string'}}
     properties.update(trigger_type={'type': 'string'}, excluded_attempts={'type': 'string'},
                       target_title={'type': 'string'}, source_token={'type': 'string'})
+    if name in ('handoff_preview', 'handoff_execute'):
+        properties['delegation'] = {'type': 'boolean'}
+    if name in ('open_handoff_panel', 'handoff_status'):
+        properties['include_usage'] = {'type': 'boolean'}
     metadata = {'ui': {'visibility': ['app'] if name in ('handoff_status', 'handoff_defer') else ['app', 'model']}}
     if name == 'open_handoff_panel':
         metadata['ui']['resourceUri'] = URI
@@ -1711,10 +1829,19 @@ def read_resource(uri):
     return {'contents': [{**RESOURCE, 'text': (BIN.parent / 'ui/panel.html').read_text(encoding='utf-8')}]}
 
 
+def usage_request(request):
+    params = request.get('params')
+    if request.get('method') != 'tools/call' or not isinstance(params, dict):
+        return False
+    arguments = params.get('arguments')
+    return (params.get('name') in ('open_handoff_panel', 'handoff_status')
+            and isinstance(arguments, dict) and arguments.get('include_usage') is True)
+
+
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--deliver-and-archive']:
         sys.exit(0 if finish_queued_handoff(*sys.argv[2:], archive=True) else 1)
     if sys.argv[1:2] == ['--archive-after-delivery']:
         sys.exit(0 if archive_after_delivery(*sys.argv[2:]) else 1)
     StdioServer(TOOLS, handle, [RESOURCE], read_resource, server_name='codex-handoff',
-                server_version=VERSION, priority_tool='handoff_progress').run()
+                server_version=VERSION, priority_tool='handoff_progress', isolated_request=usage_request).run()

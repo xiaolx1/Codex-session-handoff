@@ -7,7 +7,7 @@
 <style>
 :root {
     color-scheme: light dark;
-    font: 13px/1.55 var(--font-sans, system-ui, sans-serif);
+    font: 15px/1.55 var(--font-sans, system-ui, sans-serif);
     font-variant-numeric: tabular-nums;
     --bg: var(--color-background-primary, light-dark(#fff, #212121));
     --surface: var(--color-background-secondary, light-dark(#f5f6f7, #2a2a2a));
@@ -30,7 +30,7 @@ header, .actions, .row { display: flex; align-items: center; gap: 8px; }
 header { align-items: start; justify-content: space-between; }
 .heading { min-width: 0; }
 h1, h2, p, dl, dd, fieldset { margin: 0; }
-h1 { font-size: 18px; line-height: 1.35; overflow-wrap: anywhere; }
+h1 { font-size: 17px; font-weight: 500; line-height: 1.35; overflow-wrap: anywhere; }
 h2 { font-size: 14px; }
 p, dt, legend, .eyebrow { color: var(--muted); }
 .eyebrow { margin-bottom: 3px; font-size: 12px; }
@@ -41,15 +41,15 @@ button, input, textarea, select { font: inherit; color: inherit; }
 button, input[type="text"], textarea, select {
     min-height: 34px;
     border: 1px solid var(--control);
-    border-radius: 5px;
-    background: var(--bg);
+    border-radius: 7px;
+    background: var(--surface);
     padding: 5px 9px;
 }
 button, summary { cursor: pointer; }
 button:hover:not(:disabled) { border-color: var(--blue); }
 button:disabled { opacity: .52; cursor: default; }
 :focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
-.primary { background: var(--blue); color: var(--on-blue); border-color: var(--blue); font-weight: 600; }
+.primary { background: light-dark(#235ab2, #2058b9); color: #fff; border-color: transparent; font-weight: 500; }
 .quiet { border-color: transparent; color: var(--muted); }
 .icon { padding: 0; width: 34px; flex: none; }
 .icon svg { width: 17px; height: 17px; vertical-align: middle; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
@@ -93,10 +93,14 @@ legend { padding: 0; margin-bottom: 4px; font-size: 12px; }
 #evidenceBox { margin-top: 8px; }
 .actions { flex-wrap: wrap; margin-top: 9px; }
 .actions .primary { margin-inline-start: auto; }
-.confirm { margin-top: 10px; padding: 9px 11px; background: var(--surface); border-radius: 5px; }
-.destination { display: block; overflow-wrap: anywhere; font-weight: 600; }
+.confirm { margin-top: 12px; padding: 12px 0 0; border-top: 1px solid var(--line); }
+.destination { display: block; overflow-wrap: anywhere; font-weight: 500; }
 .confirm p, .progress p { margin-top: 4px; overflow-wrap: anywhere; }
-.progress { margin-top: 12px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.progress { margin-top: 12px; padding: 12px 0 0; border-top: 1px solid var(--line); }
+#progressHeading { display: flex; align-items: center; gap: 9px; font-size: 16px; font-weight: 500; }
+#progressHeading::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--blue); box-shadow: 0 0 0 3px color-mix(in srgb, var(--blue) 14%, transparent); }
+.progress[data-status="done"] #progressHeading::before { background: var(--success); }
+.progress[data-status="blocked"] #progressHeading::before { background: var(--danger); }
 .progress-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 10px; }
 #progressLabel { color: var(--blue); font-size: 12px; font-weight: 600; }
 .progress[data-status="waiting"] #progressLabel, .progress[data-status="delayed"] #progressLabel,
@@ -125,6 +129,15 @@ legend { padding: 0; margin-bottom: 4px; font-size: 12px; }
 .settings .row .field { flex: 1 1 100px; }
 #count { color: var(--muted); font-size: 12px; }
 [hidden] { display: none !important; }
+.eyebrow, .metrics dt, .cache-detail, legend, .hint, #progressLabel, #progressTitle,
+.progress-steps li, .progress-times, #progressNotice, #count { font-size: 14px; }
+.confirm, .progress { font-size: 15px; }
+.delegation { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+.delegation label { display: flex; align-items: center; gap: 10px; font-weight: 500; cursor: pointer; }
+.delegation input { appearance:none; width:40px; height:24px; min-height:24px; flex:none; border:0; border-radius:20px; padding:0; margin:0; background:var(--control); position:relative; cursor:pointer; }
+.delegation input::before { content:''; display:block; position:absolute; width:18px; height:18px; top:3px; left:3px; border-radius:50%; background:#fff; }
+.delegation input:checked { background:var(--blue); }
+.delegation input:checked::before { left:19px; }
 @media (max-width: 350px) {
     main { padding-inline: 12px; }
     .actions { gap: 5px; }
@@ -148,6 +161,7 @@ legend { padding: 0; margin-bottom: 4px; font-size: 12px; }
             <div class="progress-head"><h2 id="progressHeading">交接进度</h2><span id="progressLabel"></span></div>
             <strong id="progressTitle" class="destination" hidden></strong>
             <p id="progressMessage"></p>
+            <p id="progressDelegation" class="hint"></p>
         </div>
         <ol id="progressSteps" class="progress-steps" aria-label="交接步骤" role="list">
             <li>整理</li><li>创建</li><li>接手</li><li>收尾</li>
@@ -173,6 +187,7 @@ legend { padding: 0; margin-bottom: 4px; font-size: 12px; }
     </dl>
     <p id="cacheText" class="cache-detail" hidden></p>
 </section>
+
 <p id="reason" class="reason" role="status"></p>
 <div id="notice" class="notice" hidden>
     <span id="noticeText"></span>
@@ -189,6 +204,10 @@ legend { padding: 0; margin-bottom: 4px; font-size: 12px; }
         </div>
     </fieldset>
     <p id="modeHint" class="hint"></p>
+    <div class="delegation">
+        <label><input id="delegation" type="checkbox" role="switch">由 Sol 执行</label>
+        <p id="delegationHint" class="hint"></p><p id="delegationSource" class="hint"></p>
+    </div>
     <label id="evidenceBox" class="field" hidden>已排除的方案、失败证据和下一步验证<textarea id="evidence" rows="3"></textarea></label>
     <div class="actions">
         <button id="generate">预览交接文档</button>
@@ -200,6 +219,7 @@ legend { padding: 0; margin-bottom: 4px; font-size: 12px; }
         <h2 id="confirmHeading">确认交接</h2>
         <strong id="confirmText" class="destination"></strong>
         <p id="confirmProject"></p>
+        <p id="confirmDelegation"></p>
         <p id="confirmArchive"></p>
         <div class="actions">
             <button id="cancel">返回</button>
@@ -242,6 +262,8 @@ let confirmationToken = '';
 let delivered = false;
 let choicesKey = '';
 let dismissedNotice = '';
+let delegationEdited = false;
+let delegationForced = false;
 const send = message => window.parent.postMessage({jsonrpc: '2.0', ...message}, '*');
 
 function rpc(method, params) {
@@ -250,7 +272,7 @@ function rpc(method, params) {
         const timer = setTimeout(() => {
             requests.delete(id);
             reject(Object.assign(Error('宿主响应超时，请检查交接状态'), {timedOut:true}));
-        }, method === 'tools/call' && params.name === 'handoff_execute' ? 150000 : 30000);
+        }, method === 'tools/call' && (params.name === 'handoff_execute') ? 300000 : 30000);
         requests.set(id, {resolve, reject, timer});
         send({id, method, params});
     });
@@ -270,7 +292,9 @@ function validSource() {
 function controls() {
     const locked = !validSource() || busy || delivered || Boolean(latest.delivery || awaitingProgress);
     $('composer').hidden = delivered || Boolean(latest.delivery);
-    for (const id of ['title', 'create', 'handoff', 'regular', 'phase', 'early', 'generate', 'defer', 'preview']) $(id).disabled = locked;
+    for (const id of ['title', 'create', 'handoff', 'regular', 'phase', 'early', 'generate', 'defer', 'preview', 'delegation']) $(id).disabled = locked;
+    $('model').disabled = locked || $('delegation').checked;
+    $('effort').disabled = locked || $('delegation').checked;
     $('replacePreview').disabled = locked;
     $('copy').disabled = busy || !$('preview').value;
 }
@@ -284,6 +308,10 @@ function info(data) {
     }
     const firstSourceRead = !validSource();
     latest = data;
+    if (!delegationEdited) {
+        $('delegation').checked = data.delegation === true;
+        paintDelegation();
+    }
     if (!source && data.source_confirmed === true) source = selected || '';
     const choices = [data.current, ...(data.threads || []), ...(data.recent_threads || [])];
     const rows = new Map(choices.filter(row => row?.id).map(row => [row.id, row]));
@@ -372,8 +400,9 @@ window.addEventListener('message', event => {
         send({id:message.id,result:{}});
     } else if (message.method === 'ui/notifications/host-context-changed') {
         theme(message.params?.hostContext || message.params);
-    } else if (message.method === 'ui/notifications/tool-input' && !source) {
-        source = message.params?.arguments?.[sourceKey] || '';
+    } else if (message.method === 'ui/notifications/tool-input') {
+        const next = message.params?.arguments?.[sourceKey] || '';
+        if (next && next !== source) resetSource(next);
     } else if (message.method === 'ui/notifications/tool-result' && !sawHostResult) {
         sawHostResult = true;
         const data = message.params?.structuredContent;
@@ -465,6 +494,7 @@ function paintProgress() {
     setProgressText('progressLabel', progressLabels[displayStatus]);
     setProgressText('progressTitle', title, true);
     setProgressText('progressMessage', message);
+    setProgressText('progressDelegation', $('delegation').checked ? 'Astra 规划与复核 · Sol 6.1 中档执行' : '当前模型独立完成');
     for (let i = 0; i < steps.length; i += 1) {
         steps[i].dataset.step = status === 'done' || i < step ? 'passed' : '';
         if (status !== 'done' && i === step) steps[i].setAttribute('aria-current', 'step');
@@ -581,8 +611,34 @@ async function refresh(quiet = false) {
 function draft() {
     return {...lockedSource(), max_turns:Number($('turns').value), custom_note:$('note').value,
         target_title:$('title').value.trim(), trigger_type:mode || latest.health?.trigger_type || 'regular',
-        excluded_attempts:$('evidence').value};
+        excluded_attempts:$('evidence').value, ...(delegationEdited ? {delegation:$('delegation').checked} : {})};
 }
+
+function paintDelegation() {
+    const enabled = $('delegation').checked;
+    $('delegationHint').textContent = enabled ? '新会话使用 Astra 规划与复核，Sol 6.1 中档执行。' : '关闭后由新会话的当前模型独立完成。';
+    const origin = delegationEdited ? 'manual' : latest.delegation_source || 'default';
+    $('delegationSource').textContent = '设置来源：' + ({chat:'聊天',inherited:'沿用原会话',manual:'手动',default:'默认关闭'}[origin] || '默认关闭');
+    if (enabled) {
+        if (!$('model').querySelector('option[value="gpt-6.3-astra"]')) $('model').add(new Option('Astra', 'gpt-6.3-astra'));
+        $('model').value = 'gpt-6.3-astra';
+        $('effort').value = '';
+        delegationForced = true;
+    } else if (delegationForced) {
+        $('model').value = '';
+        delegationForced = false;
+    }
+}
+
+$('delegation').onchange = () => {
+    delegationEdited = true;
+    if (!$('delegation').checked) $('model').value = '';
+    paintDelegation();
+    $('confirmation').hidden = true;
+    controls();
+};
+
+
 
 async function run(action) {
     if (busy || !hostReady || !validSource()) return;
@@ -651,6 +707,7 @@ function confirmation() {
     confirmationToken = latest.current.source_token;
     $('confirmText').textContent = $('title').value.trim();
     $('confirmProject').textContent = latest.current.cwd || '';
+    $('confirmDelegation').textContent = $('delegation').checked ? '新会话：Astra 规划与复核；Sol 6.1 中档执行。' : '新会话：当前模型独立完成。';
     $('confirmArchive').textContent =
         '系统确认新会话接手，并出现在侧栏的原项目或「最近」后，会在原会话空闲时归档。';
     $('confirmation').hidden = false;
@@ -668,6 +725,7 @@ $('cancel').onclick = hideConfirmation;
 $('confirmation').addEventListener('keydown', event => {
     if (event.key === 'Escape' && !busy) hideConfirmation();
 });
+$('model').onchange = $('effort').onchange = () => { $('confirmation').hidden = true; };
 $('regular').onchange = () => selectMode('');
 $('phase').onchange = () => { selectMode('phase_close'); run(generate); };
 $('early').onchange = () => selectMode('early_stop');
@@ -682,13 +740,13 @@ $('defer').onclick = () => run(async () => {
     info(await call('handoff_defer', {...lockedSource(), enabled}));
     $('feedback').textContent = enabled ? '已标记待交接。' : '已取消待交接标记。';
 });
-$('source').onchange = () => {
+function resetSource(next) {
     const fields = ['preview', 'title', 'evidence', 'note', 'turns', 'model', 'effort'];
     if (source) drafts.set(source, {
         fields: fields.map(id => $(id).value), mode, titleEdited, previewKey, previewOriginal,
-        sourceCheckpoint, count: $('count').textContent
+        sourceCheckpoint, delegationEdited, delegation: $('delegation').checked, count: $('count').textContent
     });
-    source = $('source').value;
+    source = next;
     const saved = drafts.get(source);
     awaitingProgress = '';
     delivered = false;
@@ -701,6 +759,9 @@ $('source').onchange = () => {
     $('replacePreview').hidden = true;
     generation += 1;
     latest = {};
+    delegationEdited = saved?.delegationEdited || false;
+    $('delegation').checked = saved?.delegation || false;
+    paintDelegation();
     titleEdited = saved?.titleEdited || false;
     previewKey = saved?.previewKey || '';
     previewOriginal = saved?.previewOriginal || '';
@@ -711,7 +772,8 @@ $('source').onchange = () => {
     selectMode(saved?.mode || '');
     controls();
     refresh();
-};
+}
+$('source').onchange = () => resetSource($('source').value);
 $('copy').onclick = async () => {
     if (!$('preview').value) return;
     try { await navigator.clipboard.writeText($('preview').value); }
@@ -780,8 +842,8 @@ $('create').onclick = () => run(async () => {
         if (sourceCheckpoint) args.source_checkpoint = sourceCheckpoint;
         if (previewKey) delete args.custom_note;
     }
-    if ($('model').value) args.model = $('model').value;
-    if ($('effort').value) args.reasoning_effort = $('effort').value;
+    if (!$('delegation').checked && $('model').value) args.model = $('model').value;
+    if (!$('delegation').checked && $('effort').value) args.reasoning_effort = $('effort').value;
     await deliver(args);
 });
 
@@ -790,7 +852,7 @@ controls();
 (async () => {
     try {
         const data = await rpc('ui/initialize', {protocolVersion:'2026-01-26',
-            appInfo:{name:'codex-handoff',version:'1.5.2'},appCapabilities:{}});
+            appInfo:{name:'codex-handoff',version:'1.5.3'},appCapabilities:{}});
         theme(data.hostContext);
         send({method:'ui/notifications/initialized',params:{}});
         hostReady = true;

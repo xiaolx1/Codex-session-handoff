@@ -7,10 +7,13 @@ internal sealed class Dock
 {
     private const int WideWidth = 130;
     private const int CompactWidth = 118;
+    internal const int UsageWidth = 25;
     public HostSignal Host;
     public Rectangle Bounds;
     public bool Compact;
     public float Scale;
+    public bool HideUsageIcon;
+    internal int UsageInset { get { return Host.Kind == "codex" && !HideUsageIcon ? UsageWidth : 0; } }
 
     internal static Dock Probe(HostSignal host)
     {
@@ -53,9 +56,12 @@ internal sealed class Dock
         int right = anchor.Left - (int)Math.Round(10 * scale);
         int y = anchor.Top + (anchor.Height - height) / 2;
         int left = Math.Max(host.Client.Left + 8, editor.Left);
-        foreach (int width in new int[] { WideWidth, CompactWidth })
+        int[] widths = host.Kind == "codex" ? new int[] { WideWidth, CompactWidth, CompactWidth } : new int[] { WideWidth, CompactWidth };
+        for (int layout = 0; layout < widths.Length; layout++)
         {
-            int pixels = (int)Math.Round(width * scale);
+            int width = widths[layout];
+            bool hideUsage = layout == 2;
+            int pixels = (int)Math.Round((width + (host.Kind == "codex" && !hideUsage ? UsageWidth : 0)) * scale);
             Rectangle candidate = new Rectangle(right - pixels, y, pixels, height);
             bool moved;
             do
@@ -69,7 +75,7 @@ internal sealed class Dock
                 }
             } while (moved);
             if (candidate.Left >= left && host.Client.Contains(candidate))
-                return new Dock { Host = host, Bounds = candidate, Compact = width == CompactWidth, Scale = scale };
+                return new Dock { Host = host, Bounds = candidate, Compact = width == CompactWidth, Scale = scale, HideUsageIcon = hideUsage };
         }
         return null;
     }

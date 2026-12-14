@@ -18,7 +18,7 @@ def main():
     selected = ['codex-handoff', 'shared', 'scripts/install_codex.ps1', 'scripts/Install-Windows.cmd',
                 'scripts/Install-Windows.ps1', 'overlay/bridge.py', 'overlay/start_overlay.ps1',
                 'overlay/start_overlay.cmd', 'overlay/toggle_autostart.ps1', 'README.md', 'README.en.md',
-                'docs/handoff-progress.png', 'docs/panel-progress.png', 'docs/overlay-in-composer.png', 'LICENSE']
+                'docs/usage-overview.png', 'docs/handoff-confirmation.png', 'docs/handoff-progress.png', 'docs/panel-progress.png', 'docs/overlay-in-composer.png', 'LICENSE']
     archive = subprocess.check_output(['git', 'archive', '--format=zip', 'HEAD', '--', *selected], cwd=ROOT)
     marketplace = 'codex-handoff/.agents/plugins/marketplace.json'
     args.output.parent.mkdir(parents=True, exist_ok=True)

@@ -1,6 +1,6 @@
 {
   "name": "codex-handoff",
-  "version": "1.5.2",
+  "version": "1.5.3",
   "description": "在原项目接续任务，继承模型，保留有效要求、交接摘要与可追溯证据",
   "mcpServers": "./.mcp.json",
   "skills": "./skills/",

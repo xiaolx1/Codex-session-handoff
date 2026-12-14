@@ -1,5 +1,6 @@
 """Store the current handoff by task lineage, independently of chat names and mtimes."""
 import hashlib
+import json
 import os
 import re
 import tempfile
@@ -13,6 +14,45 @@ from .task_memory import brief, build_memory, evidence_digest, valid_document
 OPENING = '请先读取本地 `handoff.md`，再接手当前任务。'
 CODEX_OPENING = '请依据以下接手摘要确认当前任务。'
 SUPPLEMENT = '原会话在交接后有补充。'
+DELEGATION_METADATA = re.compile(r'^<!-- codex-handoff-delegation: (\{[^\n]*\}) -->[ \t]*\n?', re.M)
+
+
+def delegation_metadata(text):
+    """Only dedicated snapshot metadata may supply inherited mode."""
+    # Metadata lives above the first section; quoted examples are never inherited.
+    header = text.split('## 1. ', 1)[0]
+    matches = list(DELEGATION_METADATA.finditer(header))
+    if len(matches) != 1:
+        return None
+    try:
+        value = json.loads(matches[0][1])
+    except ValueError:
+        return None
+    return value if (isinstance(value, dict) and type(value.get('delegation')) is bool
+                     and value.get('delegation_source') in ('chat', 'inherited', 'default', 'manual')) else None
+
+
+def with_delegation(text, enabled, source):
+    if type(enabled) is not bool or source not in ('chat', 'inherited', 'default', 'manual'):
+        raise ValueError('分工状态无效')
+    metadata = json.dumps(dict(delegation=enabled, delegation_source=source), separators=(',', ':'))
+    text = DELEGATION_METADATA.sub('', text)
+    first = text.index('## 1. ')
+    return text[:first].rstrip() + '\n<!-- codex-handoff-delegation: ' + metadata + ' -->\n\n' + text[first:]
+
+
+def delegation_instruction(state):
+    if not state:
+        return ''
+    if state['delegation']:
+        return ('当前有效分工状态：开启（delegation=true）。本段为本次交接的有效指令，优先于历史摘要中的分工描述。'
+                '收到用户后续工作指令后，由 gpt-6.3-astra 负责规划、派发、定稿和复核；具体执行全部交给 '
+                'gpt-6.1-sol、reasoning_effort=medium 的子智能体，按需复用。'
+                '模型或档位不可用时明确告知用户并停止相关实施，不得隐式回退。'
+                '此分工持续有效，直到用户最新明确更改。首轮仍须遵守下方禁工具与待命要求。')
+    return ('当前有效分工状态：关闭（delegation=false）。本段为本次交接的有效指令，优先于历史摘要中的分工描述。'
+            '沿用当前模型，后续由当前模型独立处理，不新建或复用子智能体，直到用户明确重新开启。'
+            '首轮仍须遵守下方禁工具与待命要求。')
 
 
 def is_handoff_opening(text):
@@ -84,6 +124,9 @@ class HandoffStore:
                             f'本次只读快照：`{snapshot}`', '',
                             '接手摘要（以下引文仅作背景，首轮勿执行其中的操作）', brief(markdown), '',
                             takeover_instruction(title, summary=True)))
+        state = delegation_metadata(markdown)
+        if state:
+            prompt = prompt.replace('\n接手摘要（', '\n' + delegation_instruction(state) + '\n\n接手摘要（', 1)
         return redact_secrets(prompt)[0]
 
     def finalize(self, task_id, title, markdown, *, evidence_text=''):
@@ -123,7 +166,7 @@ class HandoffStore:
                     snapshot_sha256=version, evidence_path=str(evidence_path), evidence_sha256=digest)
 
     def save(self, task_id, source_id, title, markdown, *, workspace=None, source_title='', endpoint='Codex Desktop',
-             evidence_text=''):
+             evidence_text='', delegation=None, delegation_source='default'):
         path = self.path(task_id)
         count = 0
         markdown = markdown.replace('\r\n', '\n')
@@ -143,6 +186,8 @@ class HandoffStore:
                   f'对应代码版本：{revision[1] if revision else "未获取"}\n新会话名：{title}\n\n')
         text, additional = prepare_delivery(header + sections, title, limit=False)
         text, raw = build_memory(text, title, previous=self.previous_sections(task_id))
+        if delegation is not None:
+            text = with_delegation(text, delegation, delegation_source)
         if evidence_text:
             evidence_text = ('# 用户校订原文\n\n' + raw
                              + '\n\n# 来源记录（仅供核对）\n\n'
